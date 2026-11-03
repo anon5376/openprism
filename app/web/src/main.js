@@ -605,7 +605,8 @@ function pdfUrl() {
 
 async function fitScale(doc) {
   const first = await doc.getPage(1);
-  return Math.max(0.3, ($('#pdf').clientWidth - 40) / first.getViewport({ scale: 1 }).width);
+  const width = $('#pdf').clientWidth || $('#tools-panel').clientWidth;
+  return Math.max(0.3, (width - 40) / first.getViewport({ scale: 1 }).width);
 }
 
 async function loadPdf() {
