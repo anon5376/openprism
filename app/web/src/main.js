@@ -278,21 +278,24 @@ function activeDoc(rel) {
 }
 
 function saveTab(rel) {
+  const project = S.project;
   const tab = S.tabs.get(rel);
   if (!tab) return Promise.resolve();
   tab.chain = tab.chain.then(async () => {
-    if (!tab.dirty || !S.tabs.has(rel)) return;
+    if (S.project !== project || S.tabs.get(rel) !== tab || !tab.dirty) return;
     const text = activeDoc(rel);
     tab.dirty = false;
     try {
-      const { hash } = await api('file/write', { project: S.project.root, rel, text, expected_hash: tab.hash });
+      const { hash } = await api('file/write', { project: project.root, rel, text, expected_hash: tab.hash });
       tab.hash = hash;
     } catch (error) {
       tab.dirty = true;
-      if (error.code === 'stale') showStale(rel);
-      else showNotice(`Could not save ${rel}: ${error.message}`);
+      if (S.project === project && S.tabs.get(rel) === tab) {
+        if (error.code === 'stale') showStale(rel);
+        else showNotice(`Could not save ${rel}: ${error.message}`);
+      }
     }
-    renderTabs();
+    if (S.project === project && S.tabs.get(rel) === tab) renderTabs();
   });
   return tab.chain;
 }
@@ -322,9 +325,11 @@ function showStale(rel) {
 }
 
 async function reloadTab(rel) {
+  const project = S.project;
   const tab = S.tabs.get(rel);
   if (!tab) return;
-  const { text, hash } = await api('file/read', { project: S.project.root, rel });
+  const { text, hash } = await api('file/read', { project: project.root, rel });
+  if (S.project !== project || S.tabs.get(rel) !== tab) return;
   tab.hash = hash;
   tab.state = editorState(rel, text);
   tab.dirty = false;
@@ -338,14 +343,16 @@ async function reloadTab(rel) {
 }
 
 async function openFile(rel, line) {
+  const project = S.project;
   if (!S.tabs.has(rel)) {
     let file;
     try {
-      file = await api('file/read', { project: S.project.root, rel });
+      file = await api('file/read', { project: project.root, rel });
     } catch (error) {
-      showNotice(error.message);
+      if (S.project === project) showNotice(error.message);
       return;
     }
+    if (S.project !== project) return;
     S.tabs.set(rel, { state: editorState(rel, file.text), hash: file.hash, dirty: false, chain: Promise.resolve() });
   }
   activate(rel);
@@ -364,7 +371,10 @@ function activate(rel) {
 }
 
 async function closeTab(rel) {
+  const project = S.project;
+  const tab = S.tabs.get(rel);
   await saveTab(rel);
+  if (S.project !== project || S.tabs.get(rel) !== tab) return;
   S.tabs.delete(rel);
   if (S.active !== rel) return renderTabs();
   S.active = null;
@@ -453,9 +463,11 @@ function renderMainPicker() {
 }
 
 async function refreshTree() {
-  const { tree, main } = await api('project/tree', { project: S.project.root });
-  S.project.tree = tree;
-  S.project.main = main;
+  const project = S.project;
+  const { tree, main } = await api('project/tree', { project: project.root });
+  if (S.project !== project) return;
+  project.tree = tree;
+  project.main = main;
   renderTree();
   renderMainPicker();
 }
@@ -772,11 +784,13 @@ function renderChatList() {
     }, chat.title))));
 }
 
-function addMessage(kind, text) {
+function addMessage(kind, text, chat = S.chat) {
   const node = el('p', { class: `msg ${kind}` }, text);
-  S.chat.box.append(node);
-  $('#chat-panel').hidden = false;
-  scrollMessages();
+  chat.box.append(node);
+  if (chat === S.chat) {
+    $('#chat-panel').hidden = false;
+    scrollMessages();
+  }
   return node;
 }
 
@@ -1018,21 +1032,25 @@ function pickerKeys(event, button) {
   }
 }
 
-function renderProposal(proposal) {
+function renderProposal(proposal, chat, project) {
   const decide = async (action) => {
-    if (action === 'edit/apply') await saveAll();
     try {
-      const result = await api(action, { project: S.project.root, proposal: proposal.id });
-      await refreshTree();
-      if (S.tabs.has(result.rel)) {
-        if (result.status === 'undone' && result.hash === null && !S.files.includes(result.rel)) await closeTab(result.rel);
-        else await reloadTab(result.rel);
-      } else if (result.status === 'kept') {
-        await openFile(result.rel);
+      if (action === 'edit/apply' && S.project?.root === project) await saveAll();
+      const result = await api(action, { project, proposal: proposal.id });
+      if (S.project?.root === project) {
+        await refreshTree();
+        if (S.project?.root === project) {
+          if (S.tabs.has(result.rel)) {
+            if (result.status === 'undone' && result.hash === null && !S.files.includes(result.rel)) await closeTab(result.rel);
+            else await reloadTab(result.rel);
+          } else if (result.status === 'kept') {
+            await openFile(result.rel);
+          }
+        }
       }
       update(result.status);
     } catch (error) {
-      addMessage('err', error.message);
+      addMessage('err', error.message, chat);
     }
   };
   const lines = proposal.diff.split('\n').map((line) => {
@@ -1051,11 +1069,13 @@ function renderProposal(proposal) {
     undoButton.hidden = status !== 'kept';
     state.textContent = status === 'kept' ? 'Kept' : 'Undone';
   }
-  S.chat.box.append(el('div', { class: 'proposal' },
+  chat.box.append(el('div', { class: 'proposal' },
     el('div', { class: 'proposal-head' }, el('span', {}, `${proposal.rel}: ${proposal.summary}`), actions),
     el('pre', {}, ...lines)));
-  $('#chat-panel').hidden = false;
-  scrollMessages();
+  if (chat === S.chat) {
+    $('#chat-panel').hidden = false;
+    scrollMessages();
+  }
 }
 
 function askConsent(provider) {
@@ -1087,84 +1107,106 @@ async function send(event) {
     return;
   }
   const chat = S.chat;
-  if (!provider.has_key) {
-    addMessage('err', `${provider.name} has no API key yet. Add it in Settings.`);
-    return;
-  }
-  if (!provider.consented) {
-    if (!(await askConsent(provider))) return;
-    await api('provider/consent', { provider: provider.id });
-    provider.consented = true;
-  }
-  await saveAll();
-  $('#prompt').value = '';
-  if (chat.title === 'New chat') {
-    chat.title = text.slice(0, 40);
-    renderChatList();
-  }
-  addMessage('user', text);
-  S.sending = true;
-  $('#send').hidden = true;
-  $('#stop').hidden = false;
-  let reply = null;
-  const thinking = el('p', { class: 'msg thinking' }, 'Thinking');
-  const startedAt = Date.now();
-  const thinkingClock = setInterval(() => {
-    const seconds = Math.round((Date.now() - startedAt) / 1000);
-    if (seconds >= 5) thinking.textContent = `Thinking, ${seconds} s`;
-  }, 1000);
-  chat.box.append(thinking);
-  scrollMessages();
+  const project = S.project.root;
+  const model = S.selection.model;
+  const effort = effortInUse();
   const selection = view.state.selection.main;
   const context = {
     rel: S.active,
     selection: selection.empty ? '' : view.state.sliceDoc(selection.from, selection.to),
   };
+  if (!provider.has_key) {
+    addMessage('err', `${provider.name} has no API key yet. Add it in Settings.`, chat);
+    return;
+  }
+  S.sending = true;
+  const request = { id: null, stopRequested: false, stopSent: false, chat };
+  S.request = request;
+  let reply = null;
+  let thinking, thinkingClock;
   try {
+    if (!provider.consented) {
+      if (!(await askConsent(provider))) return;
+      await api('provider/consent', { provider: provider.id });
+      provider.consented = true;
+    }
+    if (S.project?.root === project) await saveAll();
+    if ($('#prompt').value.trim() === text) $('#prompt').value = '';
+    if (chat.title === 'New chat') {
+      chat.title = text.slice(0, 40);
+      renderChatList();
+    }
+    addMessage('user', text, chat);
+    $('#send').hidden = true;
+    $('#stop').hidden = false;
+    thinking = el('p', { class: 'msg thinking' }, 'Thinking');
+    const startedAt = Date.now();
+    thinkingClock = setInterval(() => {
+      const seconds = Math.round((Date.now() - startedAt) / 1000);
+      if (seconds >= 5) thinking.textContent = `Thinking, ${seconds} s`;
+    }, 1000);
+    chat.box.append(thinking);
+    if (chat === S.chat) scrollMessages();
     await stream('assistant/send', {
-      project: S.project.root,
+      project,
       provider: provider.id,
-      model: S.selection.model,
-      effort: effortInUse(),
+      model,
+      effort,
       conversation: chat.id,
       text,
       context,
     }, (ev) => {
       if (ev.type === 'start') {
-        S.request = ev.request;
+        request.id = ev.request;
         chat.id = ev.conversation;
+        if (request.stopRequested) stopAssistant();
       } else if (ev.type === 'text') {
         thinking.remove();
-        reply ??= addMessage('assistant', '');
+        reply ??= addMessage('assistant', '', chat);
         reply.textContent += ev.text;
-        scrollMessages();
+        if (chat === S.chat) scrollMessages();
       } else if (ev.type === 'tool_call') {
-        addMessage('tool', `Read ${ev.rel}`);
+        addMessage('tool', `Read ${ev.rel}`, chat);
         reply = null;
         chat.box.append(thinking);
       } else if (ev.type === 'edit_proposal') {
-        renderProposal(ev);
+        renderProposal(ev, chat, project);
         reply = null;
         chat.box.append(thinking);
       } else if (ev.type === 'note') {
-        addMessage('tool', ev.text);
+        addMessage('tool', ev.text, chat);
         chat.box.append(thinking);
       } else if (ev.type === 'error') {
-        addMessage('err', ev.message);
+        addMessage('err', ev.message, chat);
       } else if (ev.type === 'done' && ev.stopped) {
-        addMessage('tool', 'Stopped.');
+        addMessage('tool', 'Stopped.', chat);
       }
     });
   } catch (error) {
     if (error.code === 'needs_consent') provider.consented = false;
-    addMessage('err', error.message);
+    addMessage('err', error.message, chat);
+  } finally {
+    clearInterval(thinkingClock);
+    thinking?.remove();
+    S.sending = false;
+    S.request = null;
+    $('#send').hidden = false;
+    $('#stop').hidden = true;
   }
-  clearInterval(thinkingClock);
-  thinking.remove();
-  S.sending = false;
-  S.request = null;
-  $('#send').hidden = false;
-  $('#stop').hidden = true;
+}
+
+function stopAssistant() {
+  const request = S.request;
+  if (!request) return;
+  request.stopRequested = true;
+  if (!request.id || request.stopSent) return;
+  request.stopSent = true;
+  api('assistant/stop', { request: request.id }).catch((error) => {
+    if (S.request === request) {
+      request.stopSent = false;
+      addMessage('err', `Could not stop the assistant: ${error.message}`, request.chat);
+    }
+  });
 }
 
 // Settings
@@ -2055,7 +2097,7 @@ function wire() {
       $('#composer').requestSubmit();
     }
   };
-  $('#stop').onclick = () => { if (S.request) api('assistant/stop', { request: S.request }); };
+  $('#stop').onclick = stopAssistant;
   $('#new-chat').onclick = () => {
     newChat();
     setSideTab(false);
