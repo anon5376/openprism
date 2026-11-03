@@ -368,6 +368,7 @@ use[href="#i-more"] { fill: currentColor; }
 #welcome p { color: var(--muted); margin-bottom: 8px; }
 #composer { background: var(--panel); border-radius: calc(13px * var(--r)); padding: 10px 12px 8px; flex: none; }
 #composer textarea { background: none; border: 0; padding: 0; resize: none; outline: none; display: block; }
+.search input[type="text"]:focus-visible, #composer textarea:focus-visible { outline: 2px solid var(--accent); }
 .composer-row { display: flex; align-items: center; gap: 4px; margin: 6px -4px 0; min-width: 0; }
 .send { display: inline-flex; align-items: center; justify-content: center; width: 30px; height: 30px; border-radius: 50%; background: var(--send); color: var(--on-send); }
 .send:hover { opacity: 0.88; }
