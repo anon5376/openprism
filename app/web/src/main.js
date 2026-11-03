@@ -1172,6 +1172,7 @@ async function send(event) {
 const SECTIONS = ['models', 'instructions', 'appearance'];
 let savedInstructions = '';
 let settingsClosing = false;
+let instructionsSaving = false;
 
 function showSection(name) {
   SECTIONS.forEach((section, index) => {
@@ -1315,6 +1316,30 @@ async function loadInstructions() {
   savedInstructions = text;
   $('#instructions').value = text;
   $('#instructions-state').textContent = custom ? 'You have edited these.' : 'These are the defaults.';
+}
+
+async function saveInstructions(text, message) {
+  if (instructionsSaving) return;
+  instructionsSaving = true;
+  $('#instructions-form button[type="submit"]').disabled = true;
+  $('#instructions-reset').disabled = true;
+  const before = $('#instructions').value;
+  try {
+    const { text: saved, custom } = await api('instructions/save', { text });
+    savedInstructions = saved;
+    if ($('#instructions').value !== before && $('#instructions').value !== saved) {
+      $('#instructions-state').textContent = 'Unsaved changes.';
+      flashSaved('Earlier instructions saved; newer edits are unsaved.');
+      return;
+    }
+    $('#instructions').value = saved;
+    $('#instructions-state').textContent = custom ? 'You have edited these.' : 'These are the defaults.';
+    flashSaved(message);
+  } finally {
+    instructionsSaving = false;
+    $('#instructions-form button[type="submit"]').disabled = false;
+    $('#instructions-reset').disabled = false;
+  }
 }
 
 function flashSaved(text) {
@@ -1910,15 +1935,12 @@ function wire() {
   };
   $('#instructions-form').onsubmit = async (event) => {
     event.preventDefault();
-    await api('instructions/save', { text: $('#instructions').value });
-    await loadInstructions();
-    flashSaved('Saved');
+    await saveInstructions($('#instructions').value, 'Saved');
   };
   $('#instructions-reset').onclick = async () => {
+    if (instructionsSaving) return;
     if (!window.confirm('Reset to default? This replaces saved instructions and discards unsaved edits.')) return;
-    await api('instructions/save', { text: '' });
-    await loadInstructions();
-    flashSaved('Back to the defaults');
+    await saveInstructions('', 'Back to the defaults');
   };
   wireAppearance();
   window.addEventListener('beforeunload', () => { saveAll(); });
