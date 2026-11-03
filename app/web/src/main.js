@@ -1831,6 +1831,56 @@ function wire() {
   $('#goto-pdf-arrow').onclick = gotoPdf;
   $('#goto-source').onclick = gotoSourceFromView;
 
+  const split = $('#split');
+  const app = $('#app');
+  const right = $('#right');
+  const minWidth = 280;
+  const bounds = () => {
+    const box = app.getBoundingClientRect();
+    const splitWidth = split.getBoundingClientRect().width;
+    const max = Math.max(minWidth, Math.floor(box.width - $('#left').getBoundingClientRect().width
+      - splitWidth - minWidth));
+    return { box, max, splitWidth };
+  };
+  const setWidth = (width, max) => {
+    const value = Math.round(Math.max(minWidth, Math.min(max, width)));
+    app.style.setProperty('--right-width', `${value}px`);
+    split.setAttribute('aria-valuemin', minWidth);
+    split.setAttribute('aria-valuemax', max);
+    split.setAttribute('aria-valuenow', value);
+    split.setAttribute('aria-valuetext', `${value} pixels`);
+  };
+  const syncSplit = () => {
+    const { box, max, splitWidth } = bounds();
+    const width = right.getBoundingClientRect().width;
+    if (!box.width || !splitWidth || !width) return;
+    if (width < minWidth || width > max) setWidth(width, max);
+    else {
+      split.setAttribute('aria-valuemin', minWidth);
+      split.setAttribute('aria-valuemax', max);
+      split.setAttribute('aria-valuenow', Math.round(width));
+      split.setAttribute('aria-valuetext', `${Math.round(width)} pixels`);
+    }
+  };
+  split.onfocus = syncSplit;
+  split.onkeydown = (event) => {
+    const { box, max, splitWidth } = bounds();
+    if (!box.width || !splitWidth) return;
+    const width = right.getBoundingClientRect().width;
+    let next;
+    if (event.key === 'ArrowLeft') next = width + 10;
+    else if (event.key === 'ArrowRight') next = width - 10;
+    else if (event.key === 'Home') next = minWidth;
+    else if (event.key === 'End') next = max;
+    else return;
+    event.preventDefault();
+    setWidth(next, max);
+  };
+  const splitObserver = new ResizeObserver(syncSplit);
+  splitObserver.observe(app);
+  splitObserver.observe($('#left'));
+  splitObserver.observe(right);
+
   let dragging = false;
   $('#split').onpointerdown = (event) => {
     dragging = true;
@@ -1838,10 +1888,11 @@ function wire() {
   };
   $('#split').onpointermove = (event) => {
     if (!dragging) return;
-    const width = Math.max(280, window.innerWidth - event.clientX - 3);
-    $('#app').style.setProperty('--right-width', `${width}px`);
+    const { box, max, splitWidth } = bounds();
+    if (!splitWidth) return;
+    setWidth(box.right - event.clientX - splitWidth / 2, max);
   };
-  $('#split').onpointerup = () => { dragging = false; };
+  $('#split').onpointerup = $('#split').onpointercancel = () => { dragging = false; };
 
   // Tools
   $('#tools-toggle').onclick = () => {
