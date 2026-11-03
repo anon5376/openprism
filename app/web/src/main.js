@@ -1170,6 +1170,8 @@ async function send(event) {
 // Settings
 
 const SECTIONS = ['models', 'instructions', 'appearance'];
+let savedInstructions = '';
+let settingsClosing = false;
 
 function showSection(name) {
   SECTIONS.forEach((section, index) => {
@@ -1193,16 +1195,25 @@ async function openSettings(section = 'models') {
 }
 
 function closeSettings() {
+  if (settingsClosing) return;
+  if (!canDiscardInstructions()) return;
   const dialog = $('#settings');
   if (S.appearance.motion === 'none') {
     dialog.close();
     return;
   }
+  settingsClosing = true;
   dialog.classList.add('closing');
   setTimeout(() => {
     dialog.classList.remove('closing');
     dialog.close();
+    settingsClosing = false;
   }, 125);
+}
+
+function canDiscardInstructions() {
+  return $('#instructions').value === savedInstructions
+    || window.confirm('Discard your unsaved instruction edits?');
 }
 
 let modelTicket = 0;
@@ -1301,6 +1312,7 @@ function fillProviderForm(provider) {
 
 async function loadInstructions() {
   const { text, custom } = await api('instructions/get');
+  savedInstructions = text;
   $('#instructions').value = text;
   $('#instructions-state').textContent = custom ? 'You have edited these.' : 'These are the defaults.';
 }
@@ -1871,6 +1883,9 @@ function wire() {
   $('#start-settings').onclick = () => openSettings();
   $('#welcome-settings').onclick = () => openSettings();
   $('#settings-close').onclick = closeSettings;
+  $('#settings').oncancel = (event) => {
+    if (settingsClosing || !canDiscardInstructions()) event.preventDefault();
+  };
   document.querySelectorAll('.set-tab').forEach((tab) => {
     tab.onclick = () => {
       showSection(tab.dataset.section);
@@ -1900,6 +1915,7 @@ function wire() {
     flashSaved('Saved');
   };
   $('#instructions-reset').onclick = async () => {
+    if (!window.confirm('Reset to default? This replaces saved instructions and discards unsaved edits.')) return;
     await api('instructions/save', { text: '' });
     await loadInstructions();
     flashSaved('Back to the defaults');
