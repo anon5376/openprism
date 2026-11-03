@@ -59,6 +59,7 @@ class Project:
         self.root = root
         self.name = os.path.basename(root)
         self.compile_lock = threading.Lock()
+        self.trashed = False
         self.proc: subprocess.Popen | None = None
         self.cancelled = False
         self.last: dict | None = None
@@ -216,6 +217,8 @@ class Project:
         if not self.compile_lock.acquire(blocking=False):
             raise AppError("busy", "A compile is already running.")
         try:
+            if self.trashed:
+                raise AppError("not_open", "That project is in OpenPrism Trash.")
             return self._compile(engine, main, main_path, on_line)
         finally:
             self.proc = None

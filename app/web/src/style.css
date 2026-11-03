@@ -273,6 +273,10 @@ use[href="#i-more"] { fill: currentColor; }
 .projects-head .search { width: 280px; max-width: 100%; }
 .project-table-head { display: flex; justify-content: space-between; padding: 8px 18px; color: var(--muted); font-size: calc(var(--size-ui) - 1px); border-bottom: 1px solid var(--line); }
 #project-rows { overflow: auto; flex: 1; }
+.project-row { display: flex; }
+#project-rows .project-open { flex: 1; min-width: 0; }
+#project-rows .project-delete { width: auto; flex: none; padding: 8px 18px; }
+#start-notice { padding: 8px 18px; overflow-wrap: anywhere; }
 #project-rows button {
   display: flex;
   align-items: center;

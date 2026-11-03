@@ -1697,6 +1697,7 @@ async function loadState() {
   const state = await api('state');
   S.providers = state.providers;
   S.projects = state.projects;
+  S.trashDir = state.trash_dir;
   if (!S.settingsLoaded) {
     S.settingsLoaded = true;
     S.selection = state.settings.selection?.model ? state.settings.selection : null;
@@ -1804,6 +1805,20 @@ function age(seconds) {
   return `${Math.floor(delta / 86400)}d`;
 }
 
+async function deleteProject(row) {
+  if (!window.confirm(`Delete ${row.name}?\n\nMove ${row.path} to OpenPrism Trash (${S.trashDir}). All files and Git history stay recoverable. This is not the OS Trash.\n\nContinue?`)) return;
+  $('#start-error').hidden = true;
+  try {
+    const result = await api('project/delete', { path: row.path });
+    S.projects = S.projects.filter((project) => project.path !== row.path);
+    renderProjects();
+    $('#start-notice').textContent = `Moved ${row.name} to OpenPrism Trash. Recovery location: ${result.trash_path}. To recover, quit OpenPrism and move that folder back to ${row.path}.`;
+    $('#start-notice').hidden = false;
+  } catch (error) {
+    startError(error);
+  }
+}
+
 function renderProjects() {
   const query = $('#project-search').value.toLowerCase();
   const rows = S.projects.filter((row) => row.name.toLowerCase().includes(query));
@@ -1812,17 +1827,19 @@ function renderProjects() {
     list.replaceChildren(el('li', { class: 'empty-list' }, query ? 'No project matches that.' : 'No projects yet. Press New, or import a zip.'));
     return;
   }
-  list.replaceChildren(...rows.map((row) => el('li', {},
-    el('button', { type: 'button', title: row.path, onclick: () => openProject(() => api('project/open', { path: row.path })) },
+  list.replaceChildren(...rows.map((row) => el('li', { class: 'project-row' },
+    el('button', { type: 'button', class: 'project-open', title: row.path, onclick: () => openProject(() => api('project/open', { path: row.path })) },
       el('span', { class: 'thumb' }),
       el('span', { class: 'row-name' }, row.name, el('div', { class: 'row-path' }, row.path)),
-      el('span', { class: 'row-time' }, age(row.modified))))));
+      el('span', { class: 'row-time' }, age(row.modified))),
+    el('button', { type: 'button', class: 'project-delete', 'aria-label': `Move ${row.name} to OpenPrism Trash`, onclick: () => deleteProject(row) }, 'Delete'))));
 }
 
 function showStart() {
   $('#app').hidden = true;
   $('#start').hidden = false;
   $('#start-error').hidden = true;
+  $('#start-notice').hidden = true;
   renderProjects();
 }
 

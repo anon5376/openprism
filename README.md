@@ -19,10 +19,17 @@ Open the link it prints. The link holds a session token, so keep it to yourself.
 
 - Edits LaTeX beside a live PDF. Clicking an error goes to its line, and double-clicking the PDF goes to the source.
 - Imports and exports projects as zip files, and keeps a version history with git inside the project folder.
+- Moves deleted projects, including their files and git history, to recoverable OpenPrism Trash.
 - Has an assistant that reads your project and proposes edits as diffs. Nothing is written until you press Keep.
 - Lists the models from all your providers in one menu, under their normal names. You can switch model at any point in a chat. The new model gets the chat so far as plain text.
 - Lets you choose the effort level for each message, and only offers the levels a model reports it can use.
 - Lets you edit the instructions sent to the model, and change the theme, colours, fonts, sizes, corners and animations.
+
+## Delete and recover a project
+
+On the Projects page, Delete names the project and folder and asks for confirmation. Cancel leaves it alone. Confirm moves the complete folder to OpenPrism Trash, separate from macOS Trash, and shows the exact recovery location. By default this is under `~/Library/Application Support/OpenPrism/Trash`; with `OPENPRISM_HOME` it is under that directory's `Trash` folder.
+
+Recovery is manual: quit OpenPrism, move the retained project folder back to its original location, then reopen the app. Use Open a folder if it is not listed. There is no permanent-delete or empty-trash action. A running compile blocks deletion. Moving across filesystems is refused, and a failed move keeps the original project in place.
 
 ## API keys
 
@@ -37,7 +44,7 @@ Before the first request to a provider, the app lists what will be sent. The req
 - It runs on macOS only, because keys use the macOS keychain, and it has been run on one Mac.
 - It is a local server and a browser page, not a packaged desktop app.
 - Tectonic runs XeTeX, so projects that need pdfTeX can fail. BibTeX works, and biblatex needs `biber` installed. The first compile downloads packages and can take a few minutes.
-- Comments, file uploads in chat, voice, co-editing, a choice of TeX engine and deleting a project from the app are not built.
+- Comments, file uploads in chat, voice, co-editing and a choice of TeX engine are not built.
 
 ## Tests
 
