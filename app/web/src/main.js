@@ -251,7 +251,7 @@ function editorState(rel, text) {
       editorTheme.of(uiIsDark() ? oneDark : []),
       Prec.high(keymap.of([
         { key: 'Mod-Enter', run: () => { compile(); return true; } },
-        { key: 'Mod-s', run: () => { saveAll(); return true; } },
+        { key: 'Mod-s', run: () => { saveAll().catch(() => {}); return true; } },
         { key: 'Mod-j', run: () => { gotoPdf(); return true; } },
       ])),
       EditorView.updateListener.of((update) => {
@@ -261,7 +261,7 @@ function editorState(rel, text) {
         tab.dirty = true;
         renderTabs();
         clearTimeout(saveTimer);
-        saveTimer = setTimeout(saveAll, 800);
+        saveTimer = setTimeout(() => saveAll().catch(() => {}), 800);
         clearTimeout(outlineTimer);
         outlineTimer = setTimeout(renderOutline, 300);
         if (S.realtime) {
@@ -281,28 +281,42 @@ function saveTab(rel) {
   const project = S.project;
   const tab = S.tabs.get(rel);
   if (!tab) return Promise.resolve();
-  tab.chain = tab.chain.then(async () => {
-    if (S.project !== project || S.tabs.get(rel) !== tab || !tab.dirty) return;
+  const saving = tab.chain.then(async () => {
+    if (S.project !== project || S.tabs.get(rel) !== tab) throw new Error('The active project changed before saving.');
+    if (!tab.dirty) return;
     const text = activeDoc(rel);
-    tab.dirty = false;
     try {
       const { hash } = await api('file/write', { project: project.root, rel, text, expected_hash: tab.hash });
       tab.hash = hash;
+      if (S.project !== project || S.tabs.get(rel) !== tab) throw new Error('The active project changed while saving.');
+      tab.dirty = activeDoc(rel) !== text;
+      if (tab.dirty) throw new Error('Newer edits are still unsaved. Try again.');
     } catch (error) {
       tab.dirty = true;
       if (S.project === project && S.tabs.get(rel) === tab) {
         if (error.code === 'stale') showStale(rel);
         else showNotice(`Could not save ${rel}: ${error.message}`);
       }
+      throw error;
+    } finally {
+      if (S.project === project && S.tabs.get(rel) === tab) renderTabs();
     }
-    if (S.project === project && S.tabs.get(rel) === tab) renderTabs();
   });
-  return tab.chain;
+  // Each caller gets its failure; a later save can still retry the queue.
+  tab.chain = saving.catch(() => {});
+  return saving;
 }
 
-function saveAll() {
+function requireSaved(project) {
+  if (S.project !== project) throw new Error('The active project changed while saving.');
+  if ([...S.tabs.values()].some((tab) => tab.dirty)) throw new Error('Newer edits are still unsaved. Try again.');
+}
+
+async function saveAll() {
   clearTimeout(saveTimer);
-  return Promise.all([...S.tabs.keys()].map(saveTab));
+  const project = S.project;
+  await Promise.all([...S.tabs.keys()].map(saveTab));
+  requireSaved(project);
 }
 
 function showNotice(message, ...buttons) {
@@ -319,17 +333,22 @@ function showStale(rel) {
       class: 'pill small',
       onclick: async () => {
         $('#notice').hidden = true;
-        await reloadTab(rel);
+        await reloadTab(rel, true);
       },
     }, 'Load the disk version'));
 }
 
-async function reloadTab(rel) {
+async function reloadTab(rel, discard = false) {
   const project = S.project;
   const tab = S.tabs.get(rel);
   if (!tab) return;
+  if (tab.dirty && !discard) {
+    showNotice(`${rel} has unsaved changes. Save them or explicitly load the disk version.`);
+    return;
+  }
+  const before = activeDoc(rel);
   const { text, hash } = await api('file/read', { project: project.root, rel });
-  if (S.project !== project || S.tabs.get(rel) !== tab) return;
+  if (S.project !== project || S.tabs.get(rel) !== tab || activeDoc(rel) !== before) return;
   tab.hash = hash;
   tab.state = editorState(rel, text);
   tab.dirty = false;
@@ -373,8 +392,8 @@ function activate(rel) {
 async function closeTab(rel) {
   const project = S.project;
   const tab = S.tabs.get(rel);
-  await saveTab(rel);
-  if (S.project !== project || S.tabs.get(rel) !== tab) return;
+  try { await saveTab(rel); } catch { return; }
+  if (S.project !== project || S.tabs.get(rel) !== tab || tab?.dirty) return;
   S.tabs.delete(rel);
   if (S.active !== rel) return renderTabs();
   S.active = null;
@@ -655,7 +674,7 @@ async function gotoPdf() {
     setStatus('Compile first');
     return;
   }
-  await saveTab(S.active);
+  try { await saveTab(S.active); } catch { return; }
   const line = view.state.doc.lineAt(view.state.selection.main.head).number;
   const { target } = await api('synctex/to_pdf', { project: S.project.root, rel: S.active, line });
   if (!target) {
@@ -727,7 +746,9 @@ function renderInfo() {
 }
 
 async function renderHistory() {
-  const { commits } = await api('history/list', { project: S.project.root });
+  const project = S.project;
+  const { commits } = await api('history/list', { project: project.root });
+  if (S.project !== project) return;
   const list = $('#history-list');
   $('#history-count').textContent = commits.length ? `Showing ${commits.length} version${commits.length === 1 ? '' : 's'}` : '';
   if (!commits.length) {
@@ -741,16 +762,22 @@ async function renderHistory() {
       type: 'button',
       class: 'pill small',
       onclick: async () => {
-        await saveAll();
         try {
-          await api('history/restore', { project: S.project.root, commit: commit.id });
+          if (S.project !== project) return;
+          await saveAll();
+          await api('history/restore', { project: project.root, commit: commit.id });
+          if (S.project !== project) return;
           await refreshTree();
+          if (S.project !== project) return;
           for (const rel of [...S.tabs.keys()]) {
+            if (S.project !== project) return;
             if (S.files.includes(rel)) await reloadTab(rel);
             else await closeTab(rel);
           }
+          if (S.project !== project) return;
           await renderHistory();
         } catch (error) {
+          if (S.project !== project) return;
           $('#history-error').textContent = error.message;
           $('#history-error').hidden = false;
         }
@@ -1804,11 +1831,16 @@ function startError(error) {
 }
 
 async function openProject(request) {
+  const current = S.project;
   let project;
   try {
+    if (current) await saveAll();
+    if (S.project !== current) return;
     project = await request();
+    requireSaved(current);
   } catch (error) {
-    startError(error);
+    if (current) showNotice(error.message);
+    else startError(error);
     return;
   }
   S.project = project;
@@ -1849,10 +1881,16 @@ async function openProject(request) {
 }
 
 async function backToProjects() {
-  await saveAll();
-  S.project = null;
-  await loadState();
-  showStart();
+  const project = S.project;
+  try {
+    await saveAll();
+    await loadState();
+    requireSaved(project);
+    S.project = null;
+    showStart();
+  } catch (error) {
+    showNotice(error.message);
+  }
 }
 
 function setSideTab(chats) {
@@ -1959,8 +1997,8 @@ function wire() {
   };
   const duplicate = async () => {
     closeMenus();
-    await saveAll();
     try {
+      await saveAll();
       await openProject(() => api('project/duplicate', { project: S.project.root }));
     } catch (error) {
       showNotice(error.message);
@@ -1970,12 +2008,21 @@ function wire() {
   $('#duplicate-menu').onclick = duplicate;
   $('#rename-project').onclick = async () => {
     closeMenus();
-    const name = await askText('Rename project', S.project.name);
-    if (!name || name === S.project.name) return;
-    await saveAll();
+    const current = S.project;
+    const name = await askText('Rename project', current.name);
+    if (!name || name === current.name || S.project !== current) return;
     try {
-      const project = await api('project/rename', { project: S.project.root, name });
-      await openProject(async () => project);
+      await saveAll();
+      const project = await api('project/rename', { project: current.root, name });
+      Object.assign(current, project);
+      if (S.project !== current) return;
+      $('#project-name').textContent = current.name;
+      $('#export').href = `/api/project/export?project=${encodeURIComponent(current.root)}`;
+      if (S.pdf) $('#download-pdf').href = pdfUrl();
+      await loadState();
+      renderTree();
+      renderMainPicker();
+      renderInfo();
     } catch (error) {
       showNotice(error.message);
     }
@@ -2072,8 +2119,8 @@ function wire() {
   document.querySelectorAll('.tool-tab').forEach((tab) => { tab.onclick = () => setTool(tab.dataset.tool); });
   $('#history-form').onsubmit = async (event) => {
     event.preventDefault();
-    await saveAll();
     try {
+      await saveAll();
       const { commit } = await api('history/commit', { project: S.project.root, message: $('#history-message').value });
       if (!commit) {
         $('#history-error').textContent = 'Nothing changed since the last version.';
@@ -2165,7 +2212,7 @@ function wire() {
     await saveInstructions('', 'Back to the defaults');
   };
   wireAppearance();
-  window.addEventListener('beforeunload', () => { saveAll(); });
+  window.addEventListener('beforeunload', () => { saveAll().catch(() => {}); });
 }
 
 wire();
