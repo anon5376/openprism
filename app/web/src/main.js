@@ -1173,6 +1173,48 @@ const SECTIONS = ['models', 'instructions', 'appearance'];
 let savedInstructions = '';
 let settingsClosing = false;
 let instructionsSaving = false;
+const providerFields = ['#p-type', '#p-name', '#p-url'];
+let providerBaseline = null;
+let providerNewDraft = false;
+let providerFormVersion = 0;
+let providerBusy = false;
+
+function providerValues() {
+  return providerFields.map((field) => $(field).value);
+}
+
+function providerDirty() {
+  return providerBaseline !== null && (providerNewDraft || Boolean($('#p-key').value)
+    || providerValues().some((value, index) => value !== providerBaseline[index]));
+}
+
+function canDiscardProvider() {
+  return !providerDirty() || window.confirm('Discard unsaved provider changes, including any pasted key?');
+}
+
+function canDiscardSettings() {
+  if (!providerDirty()) return canDiscardInstructions();
+  if ($('#instructions').value === savedInstructions) return canDiscardProvider();
+  return window.confirm('Discard unsaved instruction and provider changes, including any pasted key?');
+}
+
+function leaveProviderForm() {
+  ++providerFormVersion;
+  providerBaseline = null;
+  providerNewDraft = false;
+  $('#p-key').value = '';
+}
+
+function safeProviderMessage(error, keys = []) {
+  let message = error?.message || 'The provider request failed. Try again.';
+  for (const key of keys) if (key) message = message.replaceAll(key, '[key]');
+  return message;
+}
+
+function showProviderError(error, keys = []) {
+  $('#p-error').textContent = safeProviderMessage(error, keys);
+  $('#p-error').hidden = false;
+}
 
 function showSection(name) {
   SECTIONS.forEach((section, index) => {
@@ -1197,7 +1239,8 @@ async function openSettings(section = 'models') {
 
 function closeSettings() {
   if (settingsClosing) return;
-  if (!canDiscardInstructions()) return;
+  if (!canDiscardSettings()) return;
+  leaveProviderForm();
   const dialog = $('#settings');
   if (S.appearance.motion === 'none') {
     dialog.close();
@@ -1219,6 +1262,12 @@ function canDiscardInstructions() {
 
 let modelTicket = 0;
 let modelTimer = null;
+
+function invalidateModelDiscovery() {
+  clearTimeout(modelTimer);
+  ++modelTicket;
+  showFound('');
+}
 
 function hostOf(url) {
   try {
@@ -1250,6 +1299,7 @@ function showFound(line, models = [], isBad = false) {
 
 async function loadFormModels() {
   const ticket = ++modelTicket;
+  const version = providerFormVersion;
   const key = $('#p-key').value.trim();
   const baseUrl = $('#p-url').value.trim().replace(/\/+$/, '');
   if (!key) {
@@ -1259,16 +1309,21 @@ async function loadFormModels() {
   showFound('Looking for your models…');
   try {
     const { models } = await api('provider/models', { type: $('#p-type').value, base_url: baseUrl, key });
-    if (ticket !== modelTicket) return;
+    if (ticket !== modelTicket || version !== providerFormVersion) return;
     showFound(models.length ? `Found ${models.length} ${models.length === 1 ? 'model' : 'models'}. Press Save to add them.` : 'This key lists no models. You can still save it and type a model name.', models);
   } catch (error) {
-    if (ticket !== modelTicket) return;
-    showFound(`${error.message.replace(/\.?$/, '.')} Check the key. You can still save it if this provider has no model list.`, [], true);
+    if (ticket !== modelTicket || version !== providerFormVersion) return;
+    const message = safeProviderMessage(error, [key, $('#p-key').value]);
+    showFound(`${message.replace(/\.?$/, '.')} Check the key. You can still save it if this provider has no model list.`, [], true);
   }
 }
 
 // A pasted key never follows a changed address on its own.
 function setPreset(id) {
+  providerNewDraft = false;
+  ++providerFormVersion;
+  invalidateModelDiscovery();
+  S.editingProvider = null;
   S.preset = id;
   const preset = PRESETS.find((row) => row.id === id);
   $('#p-type').value = preset.type;
@@ -1279,18 +1334,25 @@ function setPreset(id) {
   $('#p-key-state').textContent = keyHint();
   $('#p-error').hidden = true;
   [...$('#p-presets').children].forEach((chip) => chip.classList.toggle('on', chip.dataset.preset === id));
+  providerBaseline = providerValues();
   loadFormModels();
 }
 
 function fillProviderForm(provider) {
+  providerNewDraft = false;
+  ++providerFormVersion;
+  invalidateModelDiscovery();
   S.editingProvider = provider || null;
+  $('#p-save').disabled = providerBusy;
   $('#provider-form-title').textContent = provider ? `Edit ${provider.name}` : 'Add a provider';
   $('#p-presets').hidden = Boolean(provider);
   $('#p-clear').hidden = !provider;
   $('#p-error').hidden = true;
   if (!$('#p-presets').children.length) {
     $('#p-presets').append(...PRESETS.map((preset) => {
-      const chip = el('button', { type: 'button', class: 'chip', onclick: () => setPreset(preset.id) }, preset.name);
+      const chip = el('button', { type: 'button', class: 'chip', onclick: () => {
+        if (canDiscardProvider()) setPreset(preset.id);
+      } }, preset.name);
       chip.dataset.preset = preset.id;
       return chip;
     }));
@@ -1309,6 +1371,11 @@ function fillProviderForm(provider) {
   $('#p-key').placeholder = provider.has_key ? 'A key is saved. Paste to replace it.' : 'Paste your key here';
   $('#p-key-state').textContent = keyHint();
   showFound('');
+  providerBaseline = providerValues();
+}
+
+function switchProviderForm(provider) {
+  if (canDiscardProvider()) fillProviderForm(provider);
 }
 
 async function loadInstructions() {
@@ -1360,6 +1427,60 @@ function providerStateLine(provider) {
   return count ? `Key saved. ${count} ${count === 1 ? 'model' : 'models'}.` : 'Key saved';
 }
 
+async function removeProvider(provider, keyOnly) {
+  if (providerBusy) return;
+  const message = keyOnly ? `Remove the saved key for ${provider.name}? This deletes it from the keychain.`
+    : `Delete provider ${provider.name}? This deletes any saved key and discards edits to this provider.`;
+  if (!window.confirm(message)) return;
+  const confirmedValues = providerValues();
+  const confirmedKey = $('#p-key').value;
+  providerBusy = true;
+  $('#p-save').disabled = true;
+  const version = providerFormVersion;
+  $('#p-error').hidden = true;
+  try {
+    await api(keyOnly ? 'key/delete' : 'provider/delete', { provider: provider.id });
+    if (!keyOnly) {
+      delete S.models[provider.id];
+      if (S.selection?.provider === provider.id) {
+        S.selection = null;
+        saveSettingsSoon();
+      }
+    }
+    await loadState();
+    if (keyOnly) {
+      const row = S.providers.find((entry) => entry.id === provider.id);
+      if (row) await loadProviderModels(row);
+    } else if (version === providerFormVersion && S.editingProvider?.id === provider.id) {
+      const changed = providerValues().some((value, index) => value !== confirmedValues[index])
+        || $('#p-key').value !== confirmedKey;
+      if (!changed) fillProviderForm(null);
+      else {
+        // The deleted ID cannot own edits entered after confirmation.
+        S.editingProvider = null;
+        S.preset = 'other';
+        ++providerFormVersion;
+        providerNewDraft = true;
+        invalidateModelDiscovery();
+        $('#provider-form-title').textContent = 'Unsaved new provider';
+        $('#p-presets').hidden = false;
+        $('#p-custom').hidden = false;
+        $('#p-clear').hidden = false;
+        $('#p-key').placeholder = 'Paste your key here';
+        $('#p-key-state').textContent = 'Provider deleted. These edits are an unsaved new provider draft.';
+        [...$('#p-presets').children].forEach((chip) => chip.classList.toggle('on', chip.dataset.preset === 'other'));
+      }
+    }
+  } catch {
+    if (version === providerFormVersion) showProviderError({ message: keyOnly
+      ? 'The key could not be removed. Check the provider settings and try again.'
+      : 'The provider could not be deleted. Check the provider settings and try again.' });
+  } finally {
+    providerBusy = false;
+    $('#p-save').disabled = false;
+  }
+}
+
 function renderProviderList(fresh) {
   const box = $('#provider-list');
   box.replaceChildren(...S.providers.map((provider) => {
@@ -1368,29 +1489,16 @@ function renderProviderList(fresh) {
       el('div', { class: 'provider-mono', 'aria-hidden': 'true' }, provider.name.slice(0, 1).toUpperCase()),
       el('div', { class: 'provider-name', title: provider.base_url }, provider.name),
       el('div', { class: 'provider-actions' },
-        el('button', { type: 'button', class: 'link-quiet', onclick: () => fillProviderForm(provider) }, 'Edit'),
+        el('button', { type: 'button', class: 'link-quiet', onclick: () => switchProviderForm(provider) }, 'Edit'),
         provider.has_key ? el('button', {
           type: 'button',
           class: 'link-quiet',
-          onclick: async () => {
-            await api('key/delete', { provider: provider.id });
-            await loadState();
-            loadProviderModels(S.providers.find((p) => p.id === provider.id));
-          },
+          onclick: () => removeProvider(provider, true),
         }, 'Remove key') : '',
         el('button', {
           type: 'button',
           class: 'link-quiet bad',
-          onclick: async () => {
-            await api('provider/delete', { provider: provider.id });
-            delete S.models[provider.id];
-            if (S.selection?.provider === provider.id) {
-              S.selection = null;
-              saveSettingsSoon();
-            }
-            await loadState();
-            fillProviderForm(null);
-          },
+          onclick: () => removeProvider(provider, false),
         }, 'Delete')),
       el('div', { class: 'provider-state' }, providerStateLine(provider)),
       ...(models.length ? [el('div', { class: 'model-chips' }, ...chipsOf(models, 8))] : []));
@@ -1538,8 +1646,14 @@ async function loadState() {
 
 async function saveProvider(event) {
   event.preventDefault();
+  if (providerBusy || settingsClosing) return;
+  providerBusy = true;
+  $('#p-save').disabled = true;
   const errorBox = $('#p-error');
   errorBox.hidden = true;
+  const version = providerFormVersion;
+  const draft = providerValues();
+  const ownsForm = () => version === providerFormVersion;
   const key = $('#p-key').value;
   const baseUrl = $('#p-url').value.trim();
   const fallbackName = PRESETS.find((row) => row.id === S.preset && row.id !== 'other')?.name || hostOf(baseUrl) || 'Provider';
@@ -1550,19 +1664,32 @@ async function saveProvider(event) {
       name: $('#p-name').value.trim() || fallbackName,
       base_url: baseUrl,
     });
-    if (key) await api('key/set', { provider: saved.id, key });
-    $('#p-key').value = '';
+    if (ownsForm()) {
+      S.editingProvider = saved;
+      providerNewDraft = false;
+      providerBaseline = draft;
+    }
+    if (key) {
+      await api('key/set', { provider: saved.id, key });
+      if (ownsForm() && $('#p-key').value === key && $('#p-type').value === draft[0]
+          && $('#p-url').value === draft[2]) $('#p-key').value = '';
+    }
     await loadState();
-    const row = S.providers.find((p) => p.id === saved.id);
-    fillProviderForm(null);
+    const row = S.providers.find((p) => p.id === saved.id) || saved;
     await loadProviderModels(row);
+    if (!ownsForm()) return;
+    S.editingProvider = row;
+    const unchanged = providerValues().every((value, index) => value === draft[index]) && !$('#p-key').value;
+    if (unchanged) fillProviderForm(null);
     renderProviderList(saved.id);
     setTimeout(() => renderProviderList(), 2400);
-    showFound(S.selection?.model ? '' : `${row.name} is saved. Choose a model in the menu under your message box.`);
+    showFound(unchanged ? (S.selection?.model ? '' : `${row.name} is saved. Choose a model in the menu under your message box.`)
+      : 'Earlier changes saved. Newer changes are not saved.');
   } catch (error) {
-    $('#p-key').value = '';
-    errorBox.textContent = error.message;
-    errorBox.hidden = false;
+    if (ownsForm()) showProviderError(error, [key, $('#p-key').value]);
+  } finally {
+    providerBusy = false;
+    $('#p-save').disabled = false;
   }
 }
 
@@ -1960,7 +2087,8 @@ function wire() {
   $('#welcome-settings').onclick = () => openSettings();
   $('#settings-close').onclick = closeSettings;
   $('#settings').oncancel = (event) => {
-    if (settingsClosing || !canDiscardInstructions()) event.preventDefault();
+    if (settingsClosing || !canDiscardSettings()) event.preventDefault();
+    else leaveProviderForm();
   };
   document.querySelectorAll('.set-tab').forEach((tab) => {
     tab.onclick = () => {
@@ -1969,19 +2097,20 @@ function wire() {
     };
   });
   $('#provider-form').onsubmit = saveProvider;
-  $('#p-clear').onclick = () => fillProviderForm(null);
+  $('#p-clear').onclick = () => switchProviderForm(null);
   // A pasted key never follows a changed address on its own.
-  $('#p-type').onchange = () => {
+  $('#p-type').oninput = $('#p-type').onchange = () => {
     $('#p-key').value = '';
-    showFound('');
+    invalidateModelDiscovery();
+    $('#p-key-state').textContent = keyHint();
   };
-  $('#p-url').onchange = () => {
+  $('#p-url').oninput = $('#p-url').onchange = () => {
     $('#p-key').value = '';
     $('#p-key-state').textContent = keyHint();
-    showFound('');
+    invalidateModelDiscovery();
   };
   $('#p-key').oninput = () => {
-    clearTimeout(modelTimer);
+    invalidateModelDiscovery();
     modelTimer = setTimeout(loadFormModels, 300);
   };
   $('#instructions-form').onsubmit = async (event) => {
