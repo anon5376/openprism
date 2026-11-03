@@ -142,11 +142,31 @@ class Project:
         try:
             with os.fdopen(fd, "wb") as handle:
                 handle.write(data)
-            if os.path.exists(full):
-                shutil.copymode(full, tmp)
-            else:
+            if expected_hash is None:
                 os.chmod(tmp, 0o644)
-            os.replace(tmp, full)
+                try:
+                    os.link(tmp, full)
+                except FileExistsError:
+                    raise AppError("stale", f"{rel} already exists.") from None
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    # Publication succeeded; cleanup must not turn it into a failed create.
+                    try:
+                        os.unlink(tmp)
+                    except OSError:
+                        pass  # A persistent cleanup failure may leave the temporary hard link.
+            else:
+                try:
+                    shutil.copymode(full, tmp)
+                    with open(full, "rb") as handle:
+                        current = sha256(handle.read())
+                except FileNotFoundError:
+                    raise AppError("stale", f"{rel} was removed on disk.") from None
+                if current != expected_hash:
+                    raise AppError("stale", f"{rel} changed on disk.")
+                # Detect changes during preparation; replace is not a hash-conditional CAS.
+                os.replace(tmp, full)
         except BaseException:
             if os.path.exists(tmp):
                 os.unlink(tmp)
