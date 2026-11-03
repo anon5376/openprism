@@ -150,6 +150,43 @@ class ZipTests(TempCase):
                 archive.writestr(name, data)
         return path
 
+    def test_corrupt_entry_leaves_no_partial_project(self):
+        path = self.make_zip([("good.tex", "good"), ("bad.tex", "unique-bad-content")])
+        # make_zip uses stored entries; changing the payload leaves its CRC stale.
+        with open(path, "rb") as handle:
+            data = handle.read()
+        self.assertEqual(data.count(b"unique-bad-content"), 1)
+        with open(path, "wb") as handle:
+            handle.write(data.replace(b"unique-bad-content", b"Unique-bad-content"))
+
+        for existing in (False, True):
+            with self.subTest(existing=existing):
+                dest = os.path.join(self.tmp, f"dest-{existing}")
+                if existing:
+                    os.mkdir(dest)
+                with self.assertRaises(AppError) as caught:
+                    import_zip(path, dest)
+                self.assertEqual(caught.exception.code, "bad_zip")
+                self.assertEqual(os.path.exists(dest), existing)
+                if existing:
+                    self.assertEqual(os.listdir(dest), [])
+
+    def test_import_keeps_existing_restricted_directory(self):
+        dest = os.path.join(self.tmp, "restricted")
+        os.mkdir(dest)
+        os.chmod(dest, 0o700)
+        before = os.stat(dest)
+
+        import_zip(self.make_zip([("sec/main.tex", "imported content")]), dest)
+
+        with open(os.path.join(dest, "sec", "main.tex"), encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), "imported content")
+        after = os.stat(dest)
+        with self.subTest(protection="directory identity"):
+            self.assertEqual((after.st_dev, after.st_ino), (before.st_dev, before.st_ino))
+        with self.subTest(protection="permission bits"):
+            self.assertEqual(stat.S_IMODE(after.st_mode), 0o700)
+
     def test_an_entry_that_escapes_is_refused_and_nothing_is_written(self):
         for bad in ("../evil.tex", "a/../../evil.tex", "/abs/evil.tex"):
             with self.subTest(bad=bad):
