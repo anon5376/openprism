@@ -90,6 +90,33 @@ for (const mode of ['fail', 'stale']) {
   });
 }
 
+test('a conflicted draft can be downloaded with its latest edits', async () => {
+  const ui = setup('stale');
+  let blob, downloaded;
+  ui.context.Blob = Blob;
+  ui.context.URL = { createObjectURL(value) { blob = value; return 'blob:draft'; } };
+  const el = ui.context.el;
+  ui.context.el = (tag, props, ...children) => tag === 'a'
+    ? { click() { downloaded = { name: props.download, url: props.href }; } }
+    : el(tag, props, ...children);
+  await assert.rejects(ui.context.saveTab('main.tex'), { code: 'stale' });
+  const notice = ui.$('#notice');
+  assert.match(notice.children[0].children[0], /Save conflict/);
+  ui.edit('Recovered draft with newer edits');
+  notice.children.find((item) => item.children.includes('Download draft')).onclick();
+  assert.deepEqual(downloaded, { name: 'draft-main.tex', url: 'blob:draft' });
+  assert.equal(await blob.text(), 'Recovered draft with newer edits');
+  assert.equal(ui.tab.dirty, true);
+  assert.equal(ui.calls.length, 1);
+});
+
+test('trying to leave the project keeps draft recovery actions available', async () => {
+  const ui = setup('stale');
+  await ui.context.backToProjects();
+  assert.equal(ui.S.project, ui.project);
+  assert.ok(ui.$('#notice').children.some((item) => item.children.includes('Download draft')));
+});
+
 test('successful save writes the draft and then closes its tab', async () => {
   const ui = setup('ok');
   await ui.context.closeTab('main.tex');

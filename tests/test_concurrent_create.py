@@ -15,7 +15,7 @@ class ConcurrentDocumentWriteTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.root = pathlib.Path(temporary.name)
+        self.root = pathlib.Path(temporary.name).resolve()
         self.project = Project(str(self.root))
         self.path = self.root / 'document.tex'
 
@@ -54,6 +54,106 @@ class ConcurrentDocumentWriteTests(unittest.TestCase):
         self.path.write_text('Original document', encoding='utf-8')
         expected_hash = self.project.file_read('document.tex')['hash']
         self.concurrent_write(expected_hash)
+
+    def test_update_preserves_a_replacement_at_the_last_rename(self):
+        self.path.write_bytes(b'Original document')
+        expected = self.project.file_read('document.tex')['hash']
+        external = self.root / 'incoming'
+        incoming = b'\xef\xbb\xbfExternal edit\r\n\x00\xff'
+        external.write_bytes(incoming)
+        replace = core.os.replace
+
+        def competing_replace(source, destination):
+            replace(external, self.path)
+            return replace(source, destination)
+
+        with patch.object(core.os, 'replace', side_effect=competing_replace):
+            with self.assertRaises(AppError) as conflict:
+                self.project.file_write('document.tex', 'Local draft', expected)
+        self.assertEqual(conflict.exception.code, 'stale')
+        self.assertEqual(self.path.read_bytes(), incoming)
+        self.assertEqual(list(self.root.iterdir()), [self.path])
+
+    def test_update_yields_to_a_new_file_at_publication(self):
+        self.path.write_bytes(b'First revision')
+        expected = self.project.file_read('document.tex')['hash']
+        link = core.os.link
+
+        def competing_create(source, destination, **kwargs):
+            if destination == str(self.path) and pathlib.Path(source).name.startswith('.openprism-tmp-'):
+                with self.path.open('xb') as incoming:
+                    incoming.write(b'Newer revision\r\n')
+            return link(source, destination, **kwargs)
+
+        with patch.object(core.os, 'link', side_effect=competing_create):
+            with self.assertRaises(AppError) as conflict:
+                self.project.file_write('document.tex', 'Local draft', expected)
+        self.assertEqual(conflict.exception.code, 'stale')
+        self.assertEqual(self.path.read_bytes(), b'Newer revision\r\n')
+        previous, = self.root.glob('.openprism-recovery-*/document.tex')
+        self.assertEqual(previous.read_bytes(), b'First revision')
+        self.assertIn(str(previous), conflict.exception.message)
+        self.assertEqual(self.project.file_list(), ['document.tex'])
+        self.project.history_commit('Save current file')
+        self.assertEqual(self.project._git('ls-files').splitlines(), ['document.tex'])
+
+    def test_failed_publication_restores_original_and_leaves_no_temporary_files(self):
+        self.path.write_bytes(b'Original bytes')
+        expected = self.project.file_read('document.tex')['hash']
+        link = core.os.link
+
+        def fail_publication(source, destination, **kwargs):
+            if destination == str(self.path) and pathlib.Path(source).name.startswith('.openprism-tmp-'):
+                raise OSError(errno.EIO, 'Synthetic publication failure')
+            return link(source, destination, **kwargs)
+
+        with patch.object(core.os, 'link', side_effect=fail_publication):
+            with self.assertRaises(AppError) as failed:
+                self.project.file_write('document.tex', 'Local draft', expected)
+        self.assertEqual(failed.exception.code, 'save_failed')
+        self.assertEqual(self.path.read_bytes(), b'Original bytes')
+        self.assertEqual(list(self.root.iterdir()), [self.path])
+
+    def test_volume_without_links_refuses_before_moving_the_document(self):
+        self.path.write_bytes(b'Original bytes')
+        expected = self.project.file_read('document.tex')['hash']
+        with patch.object(core.os, 'link', side_effect=OSError(errno.ENOTSUP, 'Unsupported')), \
+                patch.object(core.os, 'replace') as move:
+            with self.assertRaises(AppError) as failed:
+                self.project.file_write('document.tex', 'Local draft', expected)
+        move.assert_not_called()
+        self.assertEqual(failed.exception.code, 'save_failed')
+        self.assertEqual(self.path.read_bytes(), b'Original bytes')
+        self.assertEqual(list(self.root.iterdir()), [self.path])
+
+    def test_writer_with_file_already_open_finishes_during_publication(self):
+        for third_writer in (False, True):
+            with self.subTest(third_writer=third_writer):
+                self.path.write_bytes(b'Loaded')
+                expected = self.project.file_read('document.tex')['hash']
+                link = core.os.link
+                with self.path.open('r+b', buffering=0) as writer:
+                    def write_during_link(source, destination, **kwargs):
+                        result = link(source, destination, **kwargs)
+                        if destination == str(self.path) and pathlib.Path(source).name.startswith('.openprism-tmp-'):
+                            writer.seek(0)
+                            writer.write(b'External edit\r\n')
+                            if third_writer:
+                                self.path.write_bytes(b'Third edit')
+                        return result
+
+                    with patch.object(core.os, 'link', side_effect=write_during_link):
+                        with self.assertRaises(AppError) as conflict:
+                            self.project.file_write('document.tex', 'Local draft', expected)
+                self.assertEqual(conflict.exception.code, 'stale')
+                if third_writer:
+                    self.assertEqual(self.path.read_bytes(), b'Third edit')
+                    previous, = self.root.glob('.openprism-recovery-*/document.tex')
+                    self.assertEqual(previous.read_bytes(), b'External edit\r\n')
+                    self.assertIn(str(previous), conflict.exception.message)
+                else:
+                    self.assertEqual(self.path.read_bytes(), b'External edit\r\n')
+                    self.assertEqual(list(self.root.iterdir()), [self.path])
 
     def published_create_with_cleanup_failure(self, persistent):
         unlink = core.os.unlink

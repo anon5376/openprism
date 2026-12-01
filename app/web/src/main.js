@@ -294,7 +294,7 @@ function saveTab(rel) {
     } catch (error) {
       tab.dirty = true;
       if (S.project === project && S.tabs.get(rel) === tab) {
-        if (error.code === 'stale') showStale(rel);
+        if (error.code === 'stale') showStale(rel, error.message);
         else showNotice(`Could not save ${rel}: ${error.message}`);
       }
       throw error;
@@ -326,16 +326,33 @@ function showNotice(message, ...buttons) {
   notice.hidden = false;
 }
 
-function showStale(rel) {
-  showNotice(`${rel} changed on disk, so it was not saved.`,
+function showStale(rel, reason) {
+  const tab = S.tabs.get(rel);
+  showNotice(`Save conflict. ${reason} Your draft is still open.`,
+    el('button', {
+      type: 'button',
+      class: 'pill small',
+      onclick: () => {
+        if (S.tabs.get(rel) !== tab) return;
+        const url = URL.createObjectURL(new Blob([activeDoc(rel)], { type: 'text/plain;charset=utf-8' }));
+        el('a', { href: url, download: 'draft-' + rel.split('/').pop() }).click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      },
+    }, 'Download draft'),
     el('button', {
       type: 'button',
       class: 'pill small',
       onclick: async () => {
+        if (S.tabs.get(rel) !== tab) return;
         $('#notice').hidden = true;
         await reloadTab(rel, true);
       },
     }, 'Load the disk version'));
+}
+
+function showProjectError(error) {
+  // A stale save already displayed the recovery actions for its owning tab.
+  if (error.code !== 'stale') showNotice(error.message);
 }
 
 async function reloadTab(rel, discard = false) {
@@ -1857,7 +1874,7 @@ async function openProject(request) {
     project = await request();
     requireSaved(current);
   } catch (error) {
-    if (current) showNotice(error.message);
+    if (current) showProjectError(error);
     else startError(error);
     return;
   }
@@ -1907,7 +1924,7 @@ async function backToProjects() {
     S.project = null;
     showStart();
   } catch (error) {
-    showNotice(error.message);
+    showProjectError(error);
   }
 }
 
@@ -2019,7 +2036,7 @@ function wire() {
       await saveAll();
       await openProject(() => api('project/duplicate', { project: S.project.root }));
     } catch (error) {
-      showNotice(error.message);
+      showProjectError(error);
     }
   };
   $('#duplicate').onclick = duplicate;
@@ -2042,7 +2059,7 @@ function wire() {
       renderMainPicker();
       renderInfo();
     } catch (error) {
-      showNotice(error.message);
+      showProjectError(error);
     }
   };
 
@@ -2230,7 +2247,12 @@ function wire() {
     await saveInstructions('', 'Back to the defaults');
   };
   wireAppearance();
-  window.addEventListener('beforeunload', () => { saveAll().catch(() => {}); });
+  window.addEventListener('beforeunload', (event) => {
+    if (![...S.tabs.values()].some((tab) => tab.dirty)) return;
+    event.preventDefault();
+    event.returnValue = true;
+    saveAll().catch(() => {});
+  });
 }
 
 wire();
