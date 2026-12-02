@@ -25,6 +25,12 @@ Open the link it prints. The link holds a session token, so keep it to yourself.
 - Lets you choose the effort level for each message, and only offers the levels a model reports it can use.
 - Lets you edit the instructions sent to the model, and change the theme, colours, fonts, sizes, corners and animations.
 
+## Recover a draft after a save conflict
+
+If a file changes on disk while you edit it, OpenPrism keeps the draft in its editor tab. Choose **Download draft** to keep a separate copy. **Load the disk version** replaces the text in the tab with the current file.
+
+An existing-file save briefly moves the document into a hidden `.openprism-recovery-*` folder beside it. If the server stops during that move and the document is missing, look there for its original filename. If another writer creates the document again during the save, the conflict message gives the location of the previous version.
+
 ## Delete and recover a project
 
 On the Projects page, Delete names the project and folder and asks for confirmation. Cancel leaves it alone. Confirm moves the complete folder to OpenPrism Trash, separate from macOS Trash, and shows the exact recovery location. By default this is under `~/Library/Application Support/OpenPrism/Trash`; with `OPENPRISM_HOME` it is under that directory's `Trash` folder.

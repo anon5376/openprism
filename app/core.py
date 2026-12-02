@@ -14,9 +14,11 @@ import threading
 import time
 import zipfile
 import zlib
+from contextlib import contextmanager
 
 PRIVATE_DIRS = {".git", ".openprism"}
 HIDDEN_NAMES = PRIVATE_DIRS | {"__MACOSX", "node_modules", ".DS_Store"}
+SAVE_RECOVERY_PREFIX = ".openprism-recovery-"
 MAX_TEXT_BYTES = 5 * 1024 * 1024
 MAX_TREE_NODES = 5000
 MAX_ZIP_ENTRIES = 20000
@@ -34,6 +36,88 @@ class AppError(Exception):
 
 def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def _remove_temp(path: str) -> None:
+    # Cleanup cannot turn an already published save into a reported failure.
+    for _ in range(2):
+        try:
+            os.unlink(path)
+            return
+        except FileNotFoundError:
+            return
+        except OSError:
+            pass
+
+
+@contextmanager
+def _claim_document(full: str, replacement: str, rel: str):
+    """Move the current entry aside. On failure restore it without clobbering a newer entry."""
+    parent = os.path.dirname(full)
+    recovery = tempfile.mkdtemp(dir=parent, prefix=SAVE_RECOVERY_PREFIX)
+    original = os.path.join(recovery, os.path.basename(full))
+    try:
+        # Check hard-link support before moving the document. The placeholder
+        # also prevents a directory from being moved into the recovery folder.
+        os.link(replacement, original)
+        try:
+            os.replace(full, original)
+        except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
+            _remove_temp(original)
+            raise AppError("stale", f"{rel} was removed or replaced on disk.") from None
+        except OSError:
+            _remove_temp(original)
+            raise
+
+        try:
+            yield original
+        except BaseException:
+            try:
+                os.link(original, full, follow_symlinks=False)
+            except FileExistsError:
+                raise AppError("stale", f"{rel} changed on disk. The previous file is at {original}.") from None
+            except OSError as err:
+                raise AppError("save_failed", f"Could not restore {rel}. Recover it from {original}.") from err
+            _remove_temp(original)
+            raise
+        _remove_temp(original)
+    except OSError as err:
+        raise AppError("save_failed", f"Could not save {rel}: {err.strerror}.") from err
+    finally:
+        try:
+            os.rmdir(recovery)
+        except OSError:
+            pass  # Preserve the original when restoration or cleanup failed.
+
+
+def _matches_document(path: str, digest: str) -> bool:
+    if not stat.S_ISREG(os.lstat(path).st_mode):
+        return False
+    current = hashlib.sha256()
+    with open(path, "rb") as handle:
+        while chunk := handle.read(128 * 1024):
+            current.update(chunk)
+    return current.hexdigest() == digest
+
+
+def _publish_update(full: str, draft: str, rel: str, expected: str, digest: str) -> None:
+    with _claim_document(full, draft, rel) as original:
+        if not _matches_document(original, expected):
+            raise AppError("stale", f"{rel} changed on disk.")
+        try:
+            os.link(draft, full)
+        except FileExistsError:
+            raise AppError("stale", f"{rel} changed on disk.") from None
+        if _matches_document(original, expected):
+            return
+
+        # A writer with the old file already open edited it during publication.
+        # Roll back only our own untouched draft. A third writer keeps its file.
+        with _claim_document(full, original, rel) as published:
+            if not os.path.samefile(published, draft) or not _matches_document(published, digest):
+                raise AppError("stale", f"{rel} changed on disk.")
+            os.link(original, full)
+    raise AppError("stale", f"{rel} changed on disk.")
 
 
 def safe_path(root: str, rel: str) -> str:
@@ -76,7 +160,8 @@ class Project:
             base = os.path.join(self.root, dir_rel) if dir_rel else self.root
             entries = sorted(os.scandir(base), key=lambda e: (not e.is_dir(follow_symlinks=False), e.name.lower()))
             for entry in entries:
-                if entry.name in HIDDEN_NAMES:
+                if entry.name in HIDDEN_NAMES or (entry.name.startswith(SAVE_RECOVERY_PREFIX)
+                                                  and entry.is_dir(follow_symlinks=False)):
                     continue
                 count += 1
                 if count > MAX_TREE_NODES:
@@ -131,13 +216,13 @@ class Project:
                 raise AppError("stale", f"{rel} already exists.")
         else:
             try:
-                with open(full, "rb") as handle:
-                    current = sha256(handle.read())
+                matches = _matches_document(full, expected_hash)
             except FileNotFoundError:
                 raise AppError("stale", f"{rel} was removed on disk.") from None
-            if current != expected_hash:
+            if not matches:
                 raise AppError("stale", f"{rel} changed on disk.")
         data = text.encode("utf-8")
+        digest = sha256(data)
         os.makedirs(os.path.dirname(full), exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=os.path.dirname(full), prefix=".openprism-tmp-")
         try:
@@ -149,30 +234,15 @@ class Project:
                     os.link(tmp, full)
                 except FileExistsError:
                     raise AppError("stale", f"{rel} already exists.") from None
-                try:
-                    os.unlink(tmp)
-                except OSError:
-                    # Publication succeeded; cleanup must not turn it into a failed create.
-                    try:
-                        os.unlink(tmp)
-                    except OSError:
-                        pass  # A persistent cleanup failure may leave the temporary hard link.
             else:
                 try:
                     shutil.copymode(full, tmp)
-                    with open(full, "rb") as handle:
-                        current = sha256(handle.read())
                 except FileNotFoundError:
                     raise AppError("stale", f"{rel} was removed on disk.") from None
-                if current != expected_hash:
-                    raise AppError("stale", f"{rel} changed on disk.")
-                # Detect changes during preparation; replace is not a hash-conditional CAS.
-                os.replace(tmp, full)
-        except BaseException:
-            if os.path.exists(tmp):
-                os.unlink(tmp)
-            raise
-        return sha256(data)
+                _publish_update(full, tmp, rel, expected_hash, digest)
+        finally:
+            _remove_temp(tmp)
+        return digest
 
     def main_file_detect(self) -> str | None:
         found = []
@@ -336,9 +406,10 @@ class Project:
         if os.path.exists(exclude):
             with open(exclude, encoding="utf-8") as handle:
                 existing = handle.read()
-        if ".openprism/" not in existing:
+        missing = [rule for rule in (".openprism/", SAVE_RECOVERY_PREFIX + "*/") if rule not in existing.splitlines()]
+        if missing:
             with open(exclude, "a", encoding="utf-8") as handle:
-                handle.write("\n.openprism/\n")
+                handle.write("\n" + "\n".join(missing) + "\n")
 
     def _commit(self, message: str) -> str | None:
         self._git("add", "-A")
