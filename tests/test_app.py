@@ -342,14 +342,16 @@ class SyncTexTests(unittest.TestCase):
 class HistoryTests(TempCase):
     def test_history_disables_configured_filters_and_hooks(self):
         self.project.history_commit("first")
-        for setting in ("filter.paper.clean", "filter.paper.smudge", "filter.paper.process", "hook.paper.command"):
+        drivers = ("filter.paper.clean", "filter.paper.smudge", "filter.paper.process",
+                   "diff.paper.command", "diff.paper.textconv", "merge.paper.driver")
+        for setting in (*drivers, "hook.paper.command"):
             self.project._git("config", setting, "unused-test-command")
         self.project._git("config", "hook.paper.event", "pre-commit")
-        for setting in ("filter.paper.clean", "filter.paper.smudge", "filter.paper.process"):
+        for setting in drivers:
             self.assertEqual(self.project._git("config", "--get", setting).strip(), "")
         self.assertEqual(self.project._git("config", "--bool", "--get", "hook.paper.enabled").strip(), "false")
         self.assertEqual(self.project._git("config", "--get", "core.hooksPath").strip(), os.devnull)
-        self.write(".gitattributes", "*.tex filter=paper\n")
+        self.write(".gitattributes", "*.tex filter=paper diff=paper merge=paper\n")
         self.write("main.tex", "unaltered paper\n")
         self.project.history_commit("with attributes")
         self.assertEqual(self.project._git("show", "HEAD:main.tex"), "unaltered paper\n")

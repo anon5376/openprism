@@ -328,10 +328,11 @@ class Project:
                "-c", "submodule.recurse=false", "-c", "diff.ignoreSubmodules=all"]
         env = os.environ.copy()
         env.pop("GIT_CONFIG", None)  # The query must read the same config as add/restore.
-        # Attributes can select arbitrarily named filters. Disable their commands in
+        # Attributes can select arbitrarily named drivers. Disable their commands in
         # every config scope, including includes, while preserving required-filter failures.
         names = subprocess.run([*cmd, "config", "--includes", "-z", "--name-only", "--get-regexp",
-                                r"^(filter\..*\.(clean|smudge|process)|hook\..*\.command)$"],
+                                r"^(filter\..*\.(clean|smudge|process)|diff\..*\.(command|textconv)|"
+                                r"merge\..*\.driver|hook\..*\.command)$"],
                                env=env, capture_output=True, timeout=60)
         if names.returncode not in (0, 1):
             raise AppError("git", "The project Git configuration could not be checked.")
