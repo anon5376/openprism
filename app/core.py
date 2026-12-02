@@ -93,8 +93,11 @@ def _claim_document(full: str, replacement: str, rel: str):
 def _matches_document(path: str, digest: str) -> bool:
     if not stat.S_ISREG(os.lstat(path).st_mode):
         return False
+    current = hashlib.sha256()
     with open(path, "rb") as handle:
-        return sha256(handle.read()) == digest
+        while chunk := handle.read(128 * 1024):
+            current.update(chunk)
+    return current.hexdigest() == digest
 
 
 def _publish_update(full: str, draft: str, rel: str, expected: str, digest: str) -> None:
@@ -213,11 +216,10 @@ class Project:
                 raise AppError("stale", f"{rel} already exists.")
         else:
             try:
-                with open(full, "rb") as handle:
-                    current = sha256(handle.read())
+                matches = _matches_document(full, expected_hash)
             except FileNotFoundError:
                 raise AppError("stale", f"{rel} was removed on disk.") from None
-            if current != expected_hash:
+            if not matches:
                 raise AppError("stale", f"{rel} changed on disk.")
         data = text.encode("utf-8")
         digest = sha256(data)
