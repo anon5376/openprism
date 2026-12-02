@@ -64,7 +64,7 @@ class TempCase(unittest.TestCase):
 
 
 class PathTests(TempCase):
-    BAD = ["../outside.txt", "sec/../../outside.txt", "/etc/passwd", ".git/config", "sec/.git/config",
+    BAD = ["../outside.txt", "sec/../../outside.txt", "/etc/passwd", ".git/config", "sec/.GIT/config",
            ".openprism/build/x", "link-out/secret.txt", "file-link.txt", ""]
 
     def setUp(self):
@@ -207,10 +207,16 @@ class ZipTests(TempCase):
             import_zip(path, os.path.join(self.tmp, "dest"))
         self.assertEqual(caught.exception.code, "unsafe_zip")
 
-    def test_a_git_folder_in_a_zip_is_not_unpacked(self):
-        dest = os.path.join(self.tmp, "dest")
-        import_zip(self.make_zip([("main.tex", "x"), (".git/hooks/pre-commit", "evil")]), dest)
-        self.assertFalse(os.path.exists(os.path.join(dest, ".git")))
+    def test_git_metadata_in_any_case_rejects_the_whole_zip(self):
+        members = (".git/hooks/pre-commit", ".Git/config", ".GIT/hooks/x", r"paper\.gIt\HEAD")
+        for index, member in enumerate(members):
+            with self.subTest(member=member):
+                dest = os.path.join(self.tmp, f"dest-{index}")
+                archive = self.make_zip([("main.tex", "paper"), (member, "")])
+                with self.assertRaises(AppError) as caught:
+                    import_zip(archive, dest)
+                self.assertEqual(caught.exception.code, "unsafe_zip")
+                self.assertFalse(os.path.exists(dest))
 
     def test_export_then_import_keeps_folders_and_bytes(self):
         with open(os.path.join(self.root, "sec", "fig.bin"), "wb") as handle:
@@ -334,6 +340,26 @@ class SyncTexTests(unittest.TestCase):
 
 
 class HistoryTests(TempCase):
+    def test_history_disables_configured_filters_and_hooks(self):
+        self.project.history_commit("first")
+        for setting in ("filter.paper.clean", "filter.paper.smudge", "filter.paper.process", "hook.paper.command"):
+            self.project._git("config", setting, "unused-test-command")
+        self.project._git("config", "hook.paper.event", "pre-commit")
+        for setting in ("filter.paper.clean", "filter.paper.smudge", "filter.paper.process"):
+            self.assertEqual(self.project._git("config", "--get", setting).strip(), "")
+        self.assertEqual(self.project._git("config", "--bool", "--get", "hook.paper.enabled").strip(), "false")
+        self.assertEqual(self.project._git("config", "--get", "core.hooksPath").strip(), os.devnull)
+        self.write(".gitattributes", "*.tex filter=paper\n")
+        self.write("main.tex", "unaltered paper\n")
+        self.project.history_commit("with attributes")
+        self.assertEqual(self.project._git("show", "HEAD:main.tex"), "unaltered paper\n")
+        self.project._git("config", "filter.paper.required", "true")
+        self.write("main.tex", "requires conversion\n")
+        with self.assertRaises(AppError) as refused:
+            self.project.history_commit("requires filter")
+        self.assertEqual(refused.exception.code, "git")
+        self.assertEqual(self.project._git("show", "HEAD:main.tex"), "unaltered paper\n")
+
     def test_restore_brings_back_old_text_as_a_new_commit(self):
         first = self.project.history_commit("first")
         self.write("main.tex", "second version")
