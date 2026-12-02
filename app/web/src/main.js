@@ -251,7 +251,7 @@ function editorState(rel, text) {
       editorTheme.of(uiIsDark() ? oneDark : []),
       Prec.high(keymap.of([
         { key: 'Mod-Enter', run: () => { compile(); return true; } },
-        { key: 'Mod-s', run: () => { saveAll(); return true; } },
+        { key: 'Mod-s', run: () => { saveAll().catch(() => {}); return true; } },
         { key: 'Mod-j', run: () => { gotoPdf(); return true; } },
       ])),
       EditorView.updateListener.of((update) => {
@@ -261,7 +261,7 @@ function editorState(rel, text) {
         tab.dirty = true;
         renderTabs();
         clearTimeout(saveTimer);
-        saveTimer = setTimeout(saveAll, 800);
+        saveTimer = setTimeout(() => saveAll().catch(() => {}), 800);
         clearTimeout(outlineTimer);
         outlineTimer = setTimeout(renderOutline, 300);
         if (S.realtime) {
@@ -278,28 +278,45 @@ function activeDoc(rel) {
 }
 
 function saveTab(rel) {
+  const project = S.project;
   const tab = S.tabs.get(rel);
   if (!tab) return Promise.resolve();
-  tab.chain = tab.chain.then(async () => {
-    if (!tab.dirty || !S.tabs.has(rel)) return;
+  const saving = tab.chain.then(async () => {
+    if (S.project !== project || S.tabs.get(rel) !== tab) throw new Error('The active project changed before saving.');
+    if (!tab.dirty) return;
     const text = activeDoc(rel);
-    tab.dirty = false;
     try {
-      const { hash } = await api('file/write', { project: S.project.root, rel, text, expected_hash: tab.hash });
+      const { hash } = await api('file/write', { project: project.root, rel, text, expected_hash: tab.hash });
       tab.hash = hash;
+      if (S.project !== project || S.tabs.get(rel) !== tab) throw new Error('The active project changed while saving.');
+      tab.dirty = activeDoc(rel) !== text;
+      if (tab.dirty) throw new Error('Newer edits are still unsaved. Try again.');
     } catch (error) {
       tab.dirty = true;
-      if (error.code === 'stale') showStale(rel);
-      else showNotice(`Could not save ${rel}: ${error.message}`);
+      if (S.project === project && S.tabs.get(rel) === tab) {
+        if (error.code === 'stale') showStale(rel);
+        else showNotice(`Could not save ${rel}: ${error.message}`);
+      }
+      throw error;
+    } finally {
+      if (S.project === project && S.tabs.get(rel) === tab) renderTabs();
     }
-    renderTabs();
   });
-  return tab.chain;
+  // Each caller gets its failure; a later save can still retry the queue.
+  tab.chain = saving.catch(() => {});
+  return saving;
 }
 
-function saveAll() {
+function requireSaved(project) {
+  if (S.project !== project) throw new Error('The active project changed while saving.');
+  if ([...S.tabs.values()].some((tab) => tab.dirty)) throw new Error('Newer edits are still unsaved. Try again.');
+}
+
+async function saveAll() {
   clearTimeout(saveTimer);
-  return Promise.all([...S.tabs.keys()].map(saveTab));
+  const project = S.project;
+  await Promise.all([...S.tabs.keys()].map(saveTab));
+  requireSaved(project);
 }
 
 function showNotice(message, ...buttons) {
@@ -316,15 +333,22 @@ function showStale(rel) {
       class: 'pill small',
       onclick: async () => {
         $('#notice').hidden = true;
-        await reloadTab(rel);
+        await reloadTab(rel, true);
       },
     }, 'Load the disk version'));
 }
 
-async function reloadTab(rel) {
+async function reloadTab(rel, discard = false) {
+  const project = S.project;
   const tab = S.tabs.get(rel);
   if (!tab) return;
-  const { text, hash } = await api('file/read', { project: S.project.root, rel });
+  if (tab.dirty && !discard) {
+    showNotice(`${rel} has unsaved changes. Save them or explicitly load the disk version.`);
+    return;
+  }
+  const before = activeDoc(rel);
+  const { text, hash } = await api('file/read', { project: project.root, rel });
+  if (S.project !== project || S.tabs.get(rel) !== tab || activeDoc(rel) !== before) return;
   tab.hash = hash;
   tab.state = editorState(rel, text);
   tab.dirty = false;
@@ -338,14 +362,16 @@ async function reloadTab(rel) {
 }
 
 async function openFile(rel, line) {
+  const project = S.project;
   if (!S.tabs.has(rel)) {
     let file;
     try {
-      file = await api('file/read', { project: S.project.root, rel });
+      file = await api('file/read', { project: project.root, rel });
     } catch (error) {
-      showNotice(error.message);
+      if (S.project === project) showNotice(error.message);
       return;
     }
+    if (S.project !== project) return;
     S.tabs.set(rel, { state: editorState(rel, file.text), hash: file.hash, dirty: false, chain: Promise.resolve() });
   }
   activate(rel);
@@ -364,7 +390,10 @@ function activate(rel) {
 }
 
 async function closeTab(rel) {
-  await saveTab(rel);
+  const project = S.project;
+  const tab = S.tabs.get(rel);
+  try { await saveTab(rel); } catch { return; }
+  if (S.project !== project || S.tabs.get(rel) !== tab || tab?.dirty) return;
   S.tabs.delete(rel);
   if (S.active !== rel) return renderTabs();
   S.active = null;
@@ -453,9 +482,11 @@ function renderMainPicker() {
 }
 
 async function refreshTree() {
-  const { tree, main } = await api('project/tree', { project: S.project.root });
-  S.project.tree = tree;
-  S.project.main = main;
+  const project = S.project;
+  const { tree, main } = await api('project/tree', { project: project.root });
+  if (S.project !== project) return;
+  project.tree = tree;
+  project.main = main;
   renderTree();
   renderMainPicker();
 }
@@ -574,7 +605,8 @@ function pdfUrl() {
 
 async function fitScale(doc) {
   const first = await doc.getPage(1);
-  return Math.max(0.3, ($('#pdf').clientWidth - 40) / first.getViewport({ scale: 1 }).width);
+  const width = $('#pdf').clientWidth || $('#tools-panel').clientWidth;
+  return Math.max(0.3, (width - 40) / first.getViewport({ scale: 1 }).width);
 }
 
 async function loadPdf() {
@@ -643,7 +675,7 @@ async function gotoPdf() {
     setStatus('Compile first');
     return;
   }
-  await saveTab(S.active);
+  try { await saveTab(S.active); } catch { return; }
   const line = view.state.doc.lineAt(view.state.selection.main.head).number;
   const { target } = await api('synctex/to_pdf', { project: S.project.root, rel: S.active, line });
   if (!target) {
@@ -715,7 +747,9 @@ function renderInfo() {
 }
 
 async function renderHistory() {
-  const { commits } = await api('history/list', { project: S.project.root });
+  const project = S.project;
+  const { commits } = await api('history/list', { project: project.root });
+  if (S.project !== project) return;
   const list = $('#history-list');
   $('#history-count').textContent = commits.length ? `Showing ${commits.length} version${commits.length === 1 ? '' : 's'}` : '';
   if (!commits.length) {
@@ -729,16 +763,22 @@ async function renderHistory() {
       type: 'button',
       class: 'pill small',
       onclick: async () => {
-        await saveAll();
         try {
-          await api('history/restore', { project: S.project.root, commit: commit.id });
+          if (S.project !== project) return;
+          await saveAll();
+          await api('history/restore', { project: project.root, commit: commit.id });
+          if (S.project !== project) return;
           await refreshTree();
+          if (S.project !== project) return;
           for (const rel of [...S.tabs.keys()]) {
+            if (S.project !== project) return;
             if (S.files.includes(rel)) await reloadTab(rel);
             else await closeTab(rel);
           }
+          if (S.project !== project) return;
           await renderHistory();
         } catch (error) {
+          if (S.project !== project) return;
           $('#history-error').textContent = error.message;
           $('#history-error').hidden = false;
         }
@@ -772,11 +812,13 @@ function renderChatList() {
     }, chat.title))));
 }
 
-function addMessage(kind, text) {
+function addMessage(kind, text, chat = S.chat) {
   const node = el('p', { class: `msg ${kind}` }, text);
-  S.chat.box.append(node);
-  $('#chat-panel').hidden = false;
-  scrollMessages();
+  chat.box.append(node);
+  if (chat === S.chat) {
+    $('#chat-panel').hidden = false;
+    scrollMessages();
+  }
   return node;
 }
 
@@ -1018,21 +1060,25 @@ function pickerKeys(event, button) {
   }
 }
 
-function renderProposal(proposal) {
+function renderProposal(proposal, chat, project) {
   const decide = async (action) => {
-    if (action === 'edit/apply') await saveAll();
     try {
-      const result = await api(action, { project: S.project.root, proposal: proposal.id });
-      await refreshTree();
-      if (S.tabs.has(result.rel)) {
-        if (result.status === 'undone' && result.hash === null && !S.files.includes(result.rel)) await closeTab(result.rel);
-        else await reloadTab(result.rel);
-      } else if (result.status === 'kept') {
-        await openFile(result.rel);
+      if (action === 'edit/apply' && S.project?.root === project) await saveAll();
+      const result = await api(action, { project, proposal: proposal.id });
+      if (S.project?.root === project) {
+        await refreshTree();
+        if (S.project?.root === project) {
+          if (S.tabs.has(result.rel)) {
+            if (result.status === 'undone' && result.hash === null && !S.files.includes(result.rel)) await closeTab(result.rel);
+            else await reloadTab(result.rel);
+          } else if (result.status === 'kept') {
+            await openFile(result.rel);
+          }
+        }
       }
       update(result.status);
     } catch (error) {
-      addMessage('err', error.message);
+      addMessage('err', error.message, chat);
     }
   };
   const lines = proposal.diff.split('\n').map((line) => {
@@ -1051,11 +1097,13 @@ function renderProposal(proposal) {
     undoButton.hidden = status !== 'kept';
     state.textContent = status === 'kept' ? 'Kept' : 'Undone';
   }
-  S.chat.box.append(el('div', { class: 'proposal' },
+  chat.box.append(el('div', { class: 'proposal' },
     el('div', { class: 'proposal-head' }, el('span', {}, `${proposal.rel}: ${proposal.summary}`), actions),
     el('pre', {}, ...lines)));
-  $('#chat-panel').hidden = false;
-  scrollMessages();
+  if (chat === S.chat) {
+    $('#chat-panel').hidden = false;
+    scrollMessages();
+  }
 }
 
 function askConsent(provider) {
@@ -1087,89 +1135,156 @@ async function send(event) {
     return;
   }
   const chat = S.chat;
-  if (!provider.has_key) {
-    addMessage('err', `${provider.name} has no API key yet. Add it in Settings.`);
-    return;
-  }
-  if (!provider.consented) {
-    if (!(await askConsent(provider))) return;
-    await api('provider/consent', { provider: provider.id });
-    provider.consented = true;
-  }
-  await saveAll();
-  $('#prompt').value = '';
-  if (chat.title === 'New chat') {
-    chat.title = text.slice(0, 40);
-    renderChatList();
-  }
-  addMessage('user', text);
-  S.sending = true;
-  $('#send').hidden = true;
-  $('#stop').hidden = false;
-  let reply = null;
-  const thinking = el('p', { class: 'msg thinking' }, 'Thinking');
-  const startedAt = Date.now();
-  const thinkingClock = setInterval(() => {
-    const seconds = Math.round((Date.now() - startedAt) / 1000);
-    if (seconds >= 5) thinking.textContent = `Thinking, ${seconds} s`;
-  }, 1000);
-  chat.box.append(thinking);
-  scrollMessages();
+  const project = S.project.root;
+  const model = S.selection.model;
+  const effort = effortInUse();
   const selection = view.state.selection.main;
   const context = {
     rel: S.active,
     selection: selection.empty ? '' : view.state.sliceDoc(selection.from, selection.to),
   };
+  if (!provider.has_key) {
+    addMessage('err', `${provider.name} has no API key yet. Add it in Settings.`, chat);
+    return;
+  }
+  S.sending = true;
+  const request = { id: null, stopRequested: false, stopSent: false, chat };
+  S.request = request;
+  let reply = null;
+  let thinking, thinkingClock;
   try {
+    if (!provider.consented) {
+      if (!(await askConsent(provider))) return;
+      await api('provider/consent', { provider: provider.id });
+      provider.consented = true;
+    }
+    if (S.project?.root === project) await saveAll();
+    if ($('#prompt').value.trim() === text) $('#prompt').value = '';
+    if (chat.title === 'New chat') {
+      chat.title = text.slice(0, 40);
+      renderChatList();
+    }
+    addMessage('user', text, chat);
+    $('#send').hidden = true;
+    $('#stop').hidden = false;
+    thinking = el('p', { class: 'msg thinking' }, 'Thinking');
+    const startedAt = Date.now();
+    thinkingClock = setInterval(() => {
+      const seconds = Math.round((Date.now() - startedAt) / 1000);
+      if (seconds >= 5) thinking.textContent = `Thinking, ${seconds} s`;
+    }, 1000);
+    chat.box.append(thinking);
+    if (chat === S.chat) scrollMessages();
     await stream('assistant/send', {
-      project: S.project.root,
+      project,
       provider: provider.id,
-      model: S.selection.model,
-      effort: effortInUse(),
+      model,
+      effort,
       conversation: chat.id,
       text,
       context,
     }, (ev) => {
       if (ev.type === 'start') {
-        S.request = ev.request;
+        request.id = ev.request;
         chat.id = ev.conversation;
+        if (request.stopRequested) stopAssistant();
       } else if (ev.type === 'text') {
         thinking.remove();
-        reply ??= addMessage('assistant', '');
+        reply ??= addMessage('assistant', '', chat);
         reply.textContent += ev.text;
-        scrollMessages();
+        if (chat === S.chat) scrollMessages();
       } else if (ev.type === 'tool_call') {
-        addMessage('tool', `Read ${ev.rel}`);
+        addMessage('tool', `Read ${ev.rel}`, chat);
         reply = null;
         chat.box.append(thinking);
       } else if (ev.type === 'edit_proposal') {
-        renderProposal(ev);
+        renderProposal(ev, chat, project);
         reply = null;
         chat.box.append(thinking);
       } else if (ev.type === 'note') {
-        addMessage('tool', ev.text);
+        addMessage('tool', ev.text, chat);
         chat.box.append(thinking);
       } else if (ev.type === 'error') {
-        addMessage('err', ev.message);
+        addMessage('err', ev.message, chat);
       } else if (ev.type === 'done' && ev.stopped) {
-        addMessage('tool', 'Stopped.');
+        addMessage('tool', 'Stopped.', chat);
       }
     });
   } catch (error) {
     if (error.code === 'needs_consent') provider.consented = false;
-    addMessage('err', error.message);
+    addMessage('err', error.message, chat);
+  } finally {
+    clearInterval(thinkingClock);
+    thinking?.remove();
+    S.sending = false;
+    S.request = null;
+    $('#send').hidden = false;
+    $('#stop').hidden = true;
   }
-  clearInterval(thinkingClock);
-  thinking.remove();
-  S.sending = false;
-  S.request = null;
-  $('#send').hidden = false;
-  $('#stop').hidden = true;
+}
+
+function stopAssistant() {
+  const request = S.request;
+  if (!request) return;
+  request.stopRequested = true;
+  if (!request.id || request.stopSent) return;
+  request.stopSent = true;
+  api('assistant/stop', { request: request.id }).catch((error) => {
+    if (S.request === request) {
+      request.stopSent = false;
+      addMessage('err', `Could not stop the assistant: ${error.message}`, request.chat);
+    }
+  });
 }
 
 // Settings
 
 const SECTIONS = ['models', 'instructions', 'appearance'];
+let savedInstructions = '';
+let settingsClosing = false;
+let instructionsSaving = false;
+const providerFields = ['#p-type', '#p-name', '#p-url'];
+let providerBaseline = null;
+let providerNewDraft = false;
+let providerFormVersion = 0;
+let providerBusy = false;
+
+function providerValues() {
+  return providerFields.map((field) => $(field).value);
+}
+
+function providerDirty() {
+  return providerBaseline !== null && (providerNewDraft || Boolean($('#p-key').value)
+    || providerValues().some((value, index) => value !== providerBaseline[index]));
+}
+
+function canDiscardProvider() {
+  return !providerDirty() || window.confirm('Discard unsaved provider changes, including any pasted key?');
+}
+
+function canDiscardSettings() {
+  if (!providerDirty()) return canDiscardInstructions();
+  if ($('#instructions').value === savedInstructions) return canDiscardProvider();
+  return window.confirm('Discard unsaved instruction and provider changes, including any pasted key?');
+}
+
+function leaveProviderForm() {
+  ++providerFormVersion;
+  providerBaseline = null;
+  providerNewDraft = false;
+  $('#p-key').value = '';
+}
+
+function safeProviderMessage(error, keys = []) {
+  let message = error?.message || 'The provider request failed. Try again.';
+  for (const key of keys) if (key) message = message.replaceAll(key, '[key]');
+  return message;
+}
+
+function showProviderError(error, keys = []) {
+  $('#p-error').textContent = safeProviderMessage(error, keys);
+  $('#p-error').hidden = false;
+}
 
 function showSection(name) {
   SECTIONS.forEach((section, index) => {
@@ -1193,20 +1308,36 @@ async function openSettings(section = 'models') {
 }
 
 function closeSettings() {
+  if (settingsClosing) return;
+  if (!canDiscardSettings()) return;
+  leaveProviderForm();
   const dialog = $('#settings');
   if (S.appearance.motion === 'none') {
     dialog.close();
     return;
   }
+  settingsClosing = true;
   dialog.classList.add('closing');
   setTimeout(() => {
     dialog.classList.remove('closing');
     dialog.close();
+    settingsClosing = false;
   }, 125);
+}
+
+function canDiscardInstructions() {
+  return $('#instructions').value === savedInstructions
+    || window.confirm('Discard your unsaved instruction edits?');
 }
 
 let modelTicket = 0;
 let modelTimer = null;
+
+function invalidateModelDiscovery() {
+  clearTimeout(modelTimer);
+  ++modelTicket;
+  showFound('');
+}
 
 function hostOf(url) {
   try {
@@ -1238,6 +1369,7 @@ function showFound(line, models = [], isBad = false) {
 
 async function loadFormModels() {
   const ticket = ++modelTicket;
+  const version = providerFormVersion;
   const key = $('#p-key').value.trim();
   const baseUrl = $('#p-url').value.trim().replace(/\/+$/, '');
   if (!key) {
@@ -1247,16 +1379,21 @@ async function loadFormModels() {
   showFound('Looking for your models…');
   try {
     const { models } = await api('provider/models', { type: $('#p-type').value, base_url: baseUrl, key });
-    if (ticket !== modelTicket) return;
+    if (ticket !== modelTicket || version !== providerFormVersion) return;
     showFound(models.length ? `Found ${models.length} ${models.length === 1 ? 'model' : 'models'}. Press Save to add them.` : 'This key lists no models. You can still save it and type a model name.', models);
   } catch (error) {
-    if (ticket !== modelTicket) return;
-    showFound(`${error.message.replace(/\.?$/, '.')} Check the key. You can still save it if this provider has no model list.`, [], true);
+    if (ticket !== modelTicket || version !== providerFormVersion) return;
+    const message = safeProviderMessage(error, [key, $('#p-key').value]);
+    showFound(`${message.replace(/\.?$/, '.')} Check the key. You can still save it if this provider has no model list.`, [], true);
   }
 }
 
 // A pasted key never follows a changed address on its own.
 function setPreset(id) {
+  providerNewDraft = false;
+  ++providerFormVersion;
+  invalidateModelDiscovery();
+  S.editingProvider = null;
   S.preset = id;
   const preset = PRESETS.find((row) => row.id === id);
   $('#p-type').value = preset.type;
@@ -1267,18 +1404,25 @@ function setPreset(id) {
   $('#p-key-state').textContent = keyHint();
   $('#p-error').hidden = true;
   [...$('#p-presets').children].forEach((chip) => chip.classList.toggle('on', chip.dataset.preset === id));
+  providerBaseline = providerValues();
   loadFormModels();
 }
 
 function fillProviderForm(provider) {
+  providerNewDraft = false;
+  ++providerFormVersion;
+  invalidateModelDiscovery();
   S.editingProvider = provider || null;
+  $('#p-save').disabled = providerBusy;
   $('#provider-form-title').textContent = provider ? `Edit ${provider.name}` : 'Add a provider';
   $('#p-presets').hidden = Boolean(provider);
   $('#p-clear').hidden = !provider;
   $('#p-error').hidden = true;
   if (!$('#p-presets').children.length) {
     $('#p-presets').append(...PRESETS.map((preset) => {
-      const chip = el('button', { type: 'button', class: 'chip', onclick: () => setPreset(preset.id) }, preset.name);
+      const chip = el('button', { type: 'button', class: 'chip', onclick: () => {
+        if (canDiscardProvider()) setPreset(preset.id);
+      } }, preset.name);
       chip.dataset.preset = preset.id;
       return chip;
     }));
@@ -1297,12 +1441,42 @@ function fillProviderForm(provider) {
   $('#p-key').placeholder = provider.has_key ? 'A key is saved. Paste to replace it.' : 'Paste your key here';
   $('#p-key-state').textContent = keyHint();
   showFound('');
+  providerBaseline = providerValues();
+}
+
+function switchProviderForm(provider) {
+  if (canDiscardProvider()) fillProviderForm(provider);
 }
 
 async function loadInstructions() {
   const { text, custom } = await api('instructions/get');
+  savedInstructions = text;
   $('#instructions').value = text;
   $('#instructions-state').textContent = custom ? 'You have edited these.' : 'These are the defaults.';
+}
+
+async function saveInstructions(text, message) {
+  if (instructionsSaving) return;
+  instructionsSaving = true;
+  $('#instructions-form button[type="submit"]').disabled = true;
+  $('#instructions-reset').disabled = true;
+  const before = $('#instructions').value;
+  try {
+    const { text: saved, custom } = await api('instructions/save', { text });
+    savedInstructions = saved;
+    if ($('#instructions').value !== before && $('#instructions').value !== saved) {
+      $('#instructions-state').textContent = 'Unsaved changes.';
+      flashSaved('Earlier instructions saved; newer edits are unsaved.');
+      return;
+    }
+    $('#instructions').value = saved;
+    $('#instructions-state').textContent = custom ? 'You have edited these.' : 'These are the defaults.';
+    flashSaved(message);
+  } finally {
+    instructionsSaving = false;
+    $('#instructions-form button[type="submit"]').disabled = false;
+    $('#instructions-reset').disabled = false;
+  }
 }
 
 function flashSaved(text) {
@@ -1323,6 +1497,60 @@ function providerStateLine(provider) {
   return count ? `Key saved. ${count} ${count === 1 ? 'model' : 'models'}.` : 'Key saved';
 }
 
+async function removeProvider(provider, keyOnly) {
+  if (providerBusy) return;
+  const message = keyOnly ? `Remove the saved key for ${provider.name}? This deletes it from the keychain.`
+    : `Delete provider ${provider.name}? This deletes any saved key and discards edits to this provider.`;
+  if (!window.confirm(message)) return;
+  const confirmedValues = providerValues();
+  const confirmedKey = $('#p-key').value;
+  providerBusy = true;
+  $('#p-save').disabled = true;
+  const version = providerFormVersion;
+  $('#p-error').hidden = true;
+  try {
+    await api(keyOnly ? 'key/delete' : 'provider/delete', { provider: provider.id });
+    if (!keyOnly) {
+      delete S.models[provider.id];
+      if (S.selection?.provider === provider.id) {
+        S.selection = null;
+        saveSettingsSoon();
+      }
+    }
+    await loadState();
+    if (keyOnly) {
+      const row = S.providers.find((entry) => entry.id === provider.id);
+      if (row) await loadProviderModels(row);
+    } else if (version === providerFormVersion && S.editingProvider?.id === provider.id) {
+      const changed = providerValues().some((value, index) => value !== confirmedValues[index])
+        || $('#p-key').value !== confirmedKey;
+      if (!changed) fillProviderForm(null);
+      else {
+        // The deleted ID cannot own edits entered after confirmation.
+        S.editingProvider = null;
+        S.preset = 'other';
+        ++providerFormVersion;
+        providerNewDraft = true;
+        invalidateModelDiscovery();
+        $('#provider-form-title').textContent = 'Unsaved new provider';
+        $('#p-presets').hidden = false;
+        $('#p-custom').hidden = false;
+        $('#p-clear').hidden = false;
+        $('#p-key').placeholder = 'Paste your key here';
+        $('#p-key-state').textContent = 'Provider deleted. These edits are an unsaved new provider draft.';
+        [...$('#p-presets').children].forEach((chip) => chip.classList.toggle('on', chip.dataset.preset === 'other'));
+      }
+    }
+  } catch {
+    if (version === providerFormVersion) showProviderError({ message: keyOnly
+      ? 'The key could not be removed. Check the provider settings and try again.'
+      : 'The provider could not be deleted. Check the provider settings and try again.' });
+  } finally {
+    providerBusy = false;
+    $('#p-save').disabled = false;
+  }
+}
+
 function renderProviderList(fresh) {
   const box = $('#provider-list');
   box.replaceChildren(...S.providers.map((provider) => {
@@ -1331,29 +1559,16 @@ function renderProviderList(fresh) {
       el('div', { class: 'provider-mono', 'aria-hidden': 'true' }, provider.name.slice(0, 1).toUpperCase()),
       el('div', { class: 'provider-name', title: provider.base_url }, provider.name),
       el('div', { class: 'provider-actions' },
-        el('button', { type: 'button', class: 'link-quiet', onclick: () => fillProviderForm(provider) }, 'Edit'),
+        el('button', { type: 'button', class: 'link-quiet', onclick: () => switchProviderForm(provider) }, 'Edit'),
         provider.has_key ? el('button', {
           type: 'button',
           class: 'link-quiet',
-          onclick: async () => {
-            await api('key/delete', { provider: provider.id });
-            await loadState();
-            loadProviderModels(S.providers.find((p) => p.id === provider.id));
-          },
+          onclick: () => removeProvider(provider, true),
         }, 'Remove key') : '',
         el('button', {
           type: 'button',
           class: 'link-quiet bad',
-          onclick: async () => {
-            await api('provider/delete', { provider: provider.id });
-            delete S.models[provider.id];
-            if (S.selection?.provider === provider.id) {
-              S.selection = null;
-              saveSettingsSoon();
-            }
-            await loadState();
-            fillProviderForm(null);
-          },
+          onclick: () => removeProvider(provider, false),
         }, 'Delete')),
       el('div', { class: 'provider-state' }, providerStateLine(provider)),
       ...(models.length ? [el('div', { class: 'model-chips' }, ...chipsOf(models, 8))] : []));
@@ -1482,6 +1697,7 @@ async function loadState() {
   const state = await api('state');
   S.providers = state.providers;
   S.projects = state.projects;
+  S.trashDir = state.trash_dir;
   if (!S.settingsLoaded) {
     S.settingsLoaded = true;
     S.selection = state.settings.selection?.model ? state.settings.selection : null;
@@ -1501,8 +1717,14 @@ async function loadState() {
 
 async function saveProvider(event) {
   event.preventDefault();
+  if (providerBusy || settingsClosing) return;
+  providerBusy = true;
+  $('#p-save').disabled = true;
   const errorBox = $('#p-error');
   errorBox.hidden = true;
+  const version = providerFormVersion;
+  const draft = providerValues();
+  const ownsForm = () => version === providerFormVersion;
   const key = $('#p-key').value;
   const baseUrl = $('#p-url').value.trim();
   const fallbackName = PRESETS.find((row) => row.id === S.preset && row.id !== 'other')?.name || hostOf(baseUrl) || 'Provider';
@@ -1513,19 +1735,32 @@ async function saveProvider(event) {
       name: $('#p-name').value.trim() || fallbackName,
       base_url: baseUrl,
     });
-    if (key) await api('key/set', { provider: saved.id, key });
-    $('#p-key').value = '';
+    if (ownsForm()) {
+      S.editingProvider = saved;
+      providerNewDraft = false;
+      providerBaseline = draft;
+    }
+    if (key) {
+      await api('key/set', { provider: saved.id, key });
+      if (ownsForm() && $('#p-key').value === key && $('#p-type').value === draft[0]
+          && $('#p-url').value === draft[2]) $('#p-key').value = '';
+    }
     await loadState();
-    const row = S.providers.find((p) => p.id === saved.id);
-    fillProviderForm(null);
+    const row = S.providers.find((p) => p.id === saved.id) || saved;
     await loadProviderModels(row);
+    if (!ownsForm()) return;
+    S.editingProvider = row;
+    const unchanged = providerValues().every((value, index) => value === draft[index]) && !$('#p-key').value;
+    if (unchanged) fillProviderForm(null);
     renderProviderList(saved.id);
     setTimeout(() => renderProviderList(), 2400);
-    showFound(S.selection?.model ? '' : `${row.name} is saved. Choose a model in the menu under your message box.`);
+    showFound(unchanged ? (S.selection?.model ? '' : `${row.name} is saved. Choose a model in the menu under your message box.`)
+      : 'Earlier changes saved. Newer changes are not saved.');
   } catch (error) {
-    $('#p-key').value = '';
-    errorBox.textContent = error.message;
-    errorBox.hidden = false;
+    if (ownsForm()) showProviderError(error, [key, $('#p-key').value]);
+  } finally {
+    providerBusy = false;
+    $('#p-save').disabled = false;
   }
 }
 
@@ -1570,6 +1805,20 @@ function age(seconds) {
   return `${Math.floor(delta / 86400)}d`;
 }
 
+async function deleteProject(row) {
+  if (!window.confirm(`Delete ${row.name}?\n\nMove ${row.path} to OpenPrism Trash (${S.trashDir}). All files and Git history stay recoverable. This is not the OS Trash.\n\nContinue?`)) return;
+  $('#start-error').hidden = true;
+  try {
+    const result = await api('project/delete', { path: row.path });
+    S.projects = S.projects.filter((project) => project.path !== row.path);
+    renderProjects();
+    $('#start-notice').textContent = `Moved ${row.name} to OpenPrism Trash. Recovery location: ${result.trash_path}. To recover, quit OpenPrism and move that folder back to ${row.path}.`;
+    $('#start-notice').hidden = false;
+  } catch (error) {
+    startError(error);
+  }
+}
+
 function renderProjects() {
   const query = $('#project-search').value.toLowerCase();
   const rows = S.projects.filter((row) => row.name.toLowerCase().includes(query));
@@ -1578,17 +1827,19 @@ function renderProjects() {
     list.replaceChildren(el('li', { class: 'empty-list' }, query ? 'No project matches that.' : 'No projects yet. Press New, or import a zip.'));
     return;
   }
-  list.replaceChildren(...rows.map((row) => el('li', {},
-    el('button', { type: 'button', title: row.path, onclick: () => openProject(() => api('project/open', { path: row.path })) },
+  list.replaceChildren(...rows.map((row) => el('li', { class: 'project-row' },
+    el('button', { type: 'button', class: 'project-open', title: row.path, onclick: () => openProject(() => api('project/open', { path: row.path })) },
       el('span', { class: 'thumb' }),
       el('span', { class: 'row-name' }, row.name, el('div', { class: 'row-path' }, row.path)),
-      el('span', { class: 'row-time' }, age(row.modified))))));
+      el('span', { class: 'row-time' }, age(row.modified))),
+    el('button', { type: 'button', class: 'project-delete', 'aria-label': `Move ${row.name} to OpenPrism Trash`, onclick: () => deleteProject(row) }, 'Delete'))));
 }
 
 function showStart() {
   $('#app').hidden = true;
   $('#start').hidden = false;
   $('#start-error').hidden = true;
+  $('#start-notice').hidden = true;
   renderProjects();
 }
 
@@ -1598,11 +1849,16 @@ function startError(error) {
 }
 
 async function openProject(request) {
+  const current = S.project;
   let project;
   try {
+    if (current) await saveAll();
+    if (S.project !== current) return;
     project = await request();
+    requireSaved(current);
   } catch (error) {
-    startError(error);
+    if (current) showNotice(error.message);
+    else startError(error);
     return;
   }
   S.project = project;
@@ -1643,10 +1899,16 @@ async function openProject(request) {
 }
 
 async function backToProjects() {
-  await saveAll();
-  S.project = null;
-  await loadState();
-  showStart();
+  const project = S.project;
+  try {
+    await saveAll();
+    await loadState();
+    requireSaved(project);
+    S.project = null;
+    showStart();
+  } catch (error) {
+    showNotice(error.message);
+  }
 }
 
 function setSideTab(chats) {
@@ -1753,8 +2015,8 @@ function wire() {
   };
   const duplicate = async () => {
     closeMenus();
-    await saveAll();
     try {
+      await saveAll();
       await openProject(() => api('project/duplicate', { project: S.project.root }));
     } catch (error) {
       showNotice(error.message);
@@ -1764,12 +2026,21 @@ function wire() {
   $('#duplicate-menu').onclick = duplicate;
   $('#rename-project').onclick = async () => {
     closeMenus();
-    const name = await askText('Rename project', S.project.name);
-    if (!name || name === S.project.name) return;
-    await saveAll();
+    const current = S.project;
+    const name = await askText('Rename project', current.name);
+    if (!name || name === current.name || S.project !== current) return;
     try {
-      const project = await api('project/rename', { project: S.project.root, name });
-      await openProject(async () => project);
+      await saveAll();
+      const project = await api('project/rename', { project: current.root, name });
+      Object.assign(current, project);
+      if (S.project !== current) return;
+      $('#project-name').textContent = current.name;
+      $('#export').href = `/api/project/export?project=${encodeURIComponent(current.root)}`;
+      if (S.pdf) $('#download-pdf').href = pdfUrl();
+      await loadState();
+      renderTree();
+      renderMainPicker();
+      renderInfo();
     } catch (error) {
       showNotice(error.message);
     }
@@ -1794,6 +2065,56 @@ function wire() {
   $('#goto-pdf-arrow').onclick = gotoPdf;
   $('#goto-source').onclick = gotoSourceFromView;
 
+  const split = $('#split');
+  const app = $('#app');
+  const right = $('#right');
+  const minWidth = 280;
+  const bounds = () => {
+    const box = app.getBoundingClientRect();
+    const splitWidth = split.getBoundingClientRect().width;
+    const max = Math.max(minWidth, Math.floor(box.width - $('#left').getBoundingClientRect().width
+      - splitWidth - minWidth));
+    return { box, max, splitWidth };
+  };
+  const setWidth = (width, max) => {
+    const value = Math.round(Math.max(minWidth, Math.min(max, width)));
+    app.style.setProperty('--right-width', `${value}px`);
+    split.setAttribute('aria-valuemin', minWidth);
+    split.setAttribute('aria-valuemax', max);
+    split.setAttribute('aria-valuenow', value);
+    split.setAttribute('aria-valuetext', `${value} pixels`);
+  };
+  const syncSplit = () => {
+    const { box, max, splitWidth } = bounds();
+    const width = right.getBoundingClientRect().width;
+    if (!box.width || !splitWidth || !width) return;
+    if (width < minWidth || width > max) setWidth(width, max);
+    else {
+      split.setAttribute('aria-valuemin', minWidth);
+      split.setAttribute('aria-valuemax', max);
+      split.setAttribute('aria-valuenow', Math.round(width));
+      split.setAttribute('aria-valuetext', `${Math.round(width)} pixels`);
+    }
+  };
+  split.onfocus = syncSplit;
+  split.onkeydown = (event) => {
+    const { box, max, splitWidth } = bounds();
+    if (!box.width || !splitWidth) return;
+    const width = right.getBoundingClientRect().width;
+    let next;
+    if (event.key === 'ArrowLeft') next = width + 10;
+    else if (event.key === 'ArrowRight') next = width - 10;
+    else if (event.key === 'Home') next = minWidth;
+    else if (event.key === 'End') next = max;
+    else return;
+    event.preventDefault();
+    setWidth(next, max);
+  };
+  const splitObserver = new ResizeObserver(syncSplit);
+  splitObserver.observe(app);
+  splitObserver.observe($('#left'));
+  splitObserver.observe(right);
+
   let dragging = false;
   $('#split').onpointerdown = (event) => {
     dragging = true;
@@ -1801,10 +2122,11 @@ function wire() {
   };
   $('#split').onpointermove = (event) => {
     if (!dragging) return;
-    const width = Math.max(280, window.innerWidth - event.clientX - 3);
-    $('#app').style.setProperty('--right-width', `${width}px`);
+    const { box, max, splitWidth } = bounds();
+    if (!splitWidth) return;
+    setWidth(box.right - event.clientX - splitWidth / 2, max);
   };
-  $('#split').onpointerup = () => { dragging = false; };
+  $('#split').onpointerup = $('#split').onpointercancel = () => { dragging = false; };
 
   // Tools
   $('#tools-toggle').onclick = () => {
@@ -1815,8 +2137,8 @@ function wire() {
   document.querySelectorAll('.tool-tab').forEach((tab) => { tab.onclick = () => setTool(tab.dataset.tool); });
   $('#history-form').onsubmit = async (event) => {
     event.preventDefault();
-    await saveAll();
     try {
+      await saveAll();
       const { commit } = await api('history/commit', { project: S.project.root, message: $('#history-message').value });
       if (!commit) {
         $('#history-error').textContent = 'Nothing changed since the last version.';
@@ -1840,7 +2162,7 @@ function wire() {
       $('#composer').requestSubmit();
     }
   };
-  $('#stop').onclick = () => { if (S.request) api('assistant/stop', { request: S.request }); };
+  $('#stop').onclick = stopAssistant;
   $('#new-chat').onclick = () => {
     newChat();
     setSideTab(false);
@@ -1871,6 +2193,10 @@ function wire() {
   $('#start-settings').onclick = () => openSettings();
   $('#welcome-settings').onclick = () => openSettings();
   $('#settings-close').onclick = closeSettings;
+  $('#settings').oncancel = (event) => {
+    if (settingsClosing || !canDiscardSettings()) event.preventDefault();
+    else leaveProviderForm();
+  };
   document.querySelectorAll('.set-tab').forEach((tab) => {
     tab.onclick = () => {
       showSection(tab.dataset.section);
@@ -1878,34 +2204,33 @@ function wire() {
     };
   });
   $('#provider-form').onsubmit = saveProvider;
-  $('#p-clear').onclick = () => fillProviderForm(null);
+  $('#p-clear').onclick = () => switchProviderForm(null);
   // A pasted key never follows a changed address on its own.
-  $('#p-type').onchange = () => {
+  $('#p-type').oninput = $('#p-type').onchange = () => {
     $('#p-key').value = '';
-    showFound('');
+    invalidateModelDiscovery();
+    $('#p-key-state').textContent = keyHint();
   };
-  $('#p-url').onchange = () => {
+  $('#p-url').oninput = $('#p-url').onchange = () => {
     $('#p-key').value = '';
     $('#p-key-state').textContent = keyHint();
-    showFound('');
+    invalidateModelDiscovery();
   };
   $('#p-key').oninput = () => {
-    clearTimeout(modelTimer);
+    invalidateModelDiscovery();
     modelTimer = setTimeout(loadFormModels, 300);
   };
   $('#instructions-form').onsubmit = async (event) => {
     event.preventDefault();
-    await api('instructions/save', { text: $('#instructions').value });
-    await loadInstructions();
-    flashSaved('Saved');
+    await saveInstructions($('#instructions').value, 'Saved');
   };
   $('#instructions-reset').onclick = async () => {
-    await api('instructions/save', { text: '' });
-    await loadInstructions();
-    flashSaved('Back to the defaults');
+    if (instructionsSaving) return;
+    if (!window.confirm('Reset to default? This replaces saved instructions and discards unsaved edits.')) return;
+    await saveInstructions('', 'Back to the defaults');
   };
   wireAppearance();
-  window.addEventListener('beforeunload', () => { saveAll(); });
+  window.addEventListener('beforeunload', () => { saveAll().catch(() => {}); });
 }
 
 wire();

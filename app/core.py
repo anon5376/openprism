@@ -13,6 +13,7 @@ import tempfile
 import threading
 import time
 import zipfile
+import zlib
 
 PRIVATE_DIRS = {".git", ".openprism"}
 HIDDEN_NAMES = PRIVATE_DIRS | {"__MACOSX", "node_modules", ".DS_Store"}
@@ -58,6 +59,7 @@ class Project:
         self.root = root
         self.name = os.path.basename(root)
         self.compile_lock = threading.Lock()
+        self.trashed = False
         self.proc: subprocess.Popen | None = None
         self.cancelled = False
         self.last: dict | None = None
@@ -141,11 +143,31 @@ class Project:
         try:
             with os.fdopen(fd, "wb") as handle:
                 handle.write(data)
-            if os.path.exists(full):
-                shutil.copymode(full, tmp)
-            else:
+            if expected_hash is None:
                 os.chmod(tmp, 0o644)
-            os.replace(tmp, full)
+                try:
+                    os.link(tmp, full)
+                except FileExistsError:
+                    raise AppError("stale", f"{rel} already exists.") from None
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    # Publication succeeded; cleanup must not turn it into a failed create.
+                    try:
+                        os.unlink(tmp)
+                    except OSError:
+                        pass  # A persistent cleanup failure may leave the temporary hard link.
+            else:
+                try:
+                    shutil.copymode(full, tmp)
+                    with open(full, "rb") as handle:
+                        current = sha256(handle.read())
+                except FileNotFoundError:
+                    raise AppError("stale", f"{rel} was removed on disk.") from None
+                if current != expected_hash:
+                    raise AppError("stale", f"{rel} changed on disk.")
+                # Detect changes during preparation; replace is not a hash-conditional CAS.
+                os.replace(tmp, full)
         except BaseException:
             if os.path.exists(tmp):
                 os.unlink(tmp)
@@ -195,6 +217,8 @@ class Project:
         if not self.compile_lock.acquire(blocking=False):
             raise AppError("busy", "A compile is already running.")
         try:
+            if self.trashed:
+                raise AppError("not_open", "That project is in OpenPrism Trash.")
             return self._compile(engine, main, main_path, on_line)
         finally:
             self.proc = None
@@ -521,8 +545,9 @@ def _input_rel(name: str, root: str) -> str | None:
 
 
 def import_zip(zip_path: str, dest: str) -> None:
-    """Unpack into dest. The whole archive is checked first, so a bad one writes nothing."""
-    if os.path.exists(dest) and os.listdir(dest):
+    """Stage the archive before placing a complete project at dest."""
+    existing_dest = os.path.exists(dest)
+    if existing_dest and os.listdir(dest):
         raise AppError("dest_not_empty", f"{dest} is not empty.")
     try:
         archive = zipfile.ZipFile(zip_path)
@@ -547,15 +572,27 @@ def import_zip(zip_path: str, dest: str) -> None:
             if total > MAX_ZIP_BYTES:
                 raise AppError("bad_zip", "That zip unpacks to more than 1 GB.")
             wanted.append((info, parts))
-        os.makedirs(dest, exist_ok=True)
-        for info, parts in wanted:
-            target = os.path.join(dest, *parts)
-            if info.is_dir():
-                os.makedirs(target, exist_ok=True)
-                continue
-            os.makedirs(os.path.dirname(target), exist_ok=True)
-            with archive.open(info) as source, open(target, "wb") as sink:
-                shutil.copyfileobj(source, sink)
+        parent = os.path.dirname(os.path.abspath(dest))
+        os.makedirs(parent, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".openprism-import-", dir=parent) as tmp:
+            staged = os.path.join(tmp, "project")
+            os.mkdir(staged)
+            try:
+                for info, parts in wanted:
+                    target = os.path.join(staged, *parts)
+                    if info.is_dir():
+                        os.makedirs(target, exist_ok=True)
+                        continue
+                    os.makedirs(os.path.dirname(target), exist_ok=True)
+                    with archive.open(info) as source, open(target, "wb") as sink:
+                        shutil.copyfileobj(source, sink)
+            except (zipfile.BadZipFile, EOFError, zlib.error):
+                raise AppError("bad_zip", "That zip contains corrupt file data.") from None
+            if existing_dest:
+                for name in os.listdir(staged):
+                    os.rename(os.path.join(staged, name), os.path.join(dest, name))
+            else:
+                os.rename(staged, dest)
 
 
 def copy_project(project: Project, dest: str) -> None:

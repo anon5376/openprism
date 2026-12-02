@@ -106,17 +106,20 @@ class Keychain:
     def __init__(self, service: str = KEYCHAIN_SERVICE):
         self.service = service
 
-    def _run(self, *args: str) -> subprocess.CompletedProcess:
+    def _run(self, *args: str, input: str | None = None) -> subprocess.CompletedProcess:
         if not os.path.exists(SECURITY):
             raise AppError("keychain_unavailable", "This build stores keys in the macOS keychain only.")
-        return subprocess.run([SECURITY, *args], capture_output=True, text=True, timeout=20)
+        try:
+            return subprocess.run([SECURITY, *args], input=input, capture_output=True, text=True, timeout=20)
+        except (OSError, subprocess.TimeoutExpired):
+            raise AppError("keychain_failed", "The keychain command could not be completed.") from None
 
     def set(self, provider: str, key: str) -> None:
         key = check_key(key)
         # security -i reads its command from stdin, so the key never appears in a process listing.
         command = f'add-generic-password -U -a "{provider}" -s "{self.service}" -w "{key}"\n'
-        subprocess.run([SECURITY, "-i"], input=command, capture_output=True, text=True, timeout=20)
-        if not self.has(provider):
+        result = self._run("-i", input=command)
+        if result.returncode != 0 or self.get(provider) != key:
             raise AppError("keychain_failed", "The keychain did not accept the key.")
 
     def get(self, provider: str) -> str | None:
@@ -127,7 +130,10 @@ class Keychain:
         return self._run("find-generic-password", "-a", provider, "-s", self.service).returncode == 0
 
     def delete(self, provider: str) -> None:
-        self._run("delete-generic-password", "-a", provider, "-s", self.service)
+        result = self._run("delete-generic-password", "-a", provider, "-s", self.service)
+        # errSecItemNotFound is already the requested absent state.
+        if result.returncode not in (0, 44):
+            raise AppError("keychain_failed", "The keychain could not delete the key.")
 
 
 # Providers
@@ -207,8 +213,18 @@ class Providers:
 
     def delete(self, provider_id: str) -> None:
         with self.lock:
-            self._store([r for r in self._load() if r["id"] != provider_id])
-        self.keychain.delete(provider_id)
+            rows = self._load()
+            self._store([r for r in rows if r["id"] != provider_id])
+            try:
+                self.keychain.delete(provider_id)
+            except Exception:
+                try:
+                    # This instance's requests remain serialized through rollback.
+                    self._store(rows)
+                except Exception:
+                    raise AppError("provider_restore_failed", "Key deletion failed and the provider settings "
+                                   "could not be restored.") from None
+                raise
 
 
 # Edit proposals

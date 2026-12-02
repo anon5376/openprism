@@ -88,6 +88,7 @@ def clean_settings(data: dict) -> dict:
 class App:
     def __init__(self, home: str, projects_dir: str, port: int):
         self.home = home
+        self.trash_dir = os.path.join(os.path.realpath(home), "Trash")
         self.projects_dir = projects_dir
         self.port = port
         os.makedirs(home, mode=0o700, exist_ok=True)
@@ -150,6 +151,8 @@ class App:
                     paths.append(os.path.realpath(entry.path))
         rows = {}
         for path in paths:
+            if path == self.trash_dir or path.startswith(self.trash_dir + os.sep):
+                continue
             if path not in rows and os.path.isdir(path):
                 rows[path] = {"path": path, "name": os.path.basename(path), "modified": int(os.path.getmtime(path))}
         return sorted(rows.values(), key=lambda row: -row["modified"])
@@ -159,6 +162,39 @@ class App:
         os.makedirs(dest)
         copy_project(project, dest)
         return self.open_project(dest)
+
+    def delete_project(self, path: str) -> dict:
+        with self.lock:
+            paths = {row["path"] for row in self.project_rows()}
+            if not isinstance(path, str) or path not in paths:
+                raise AppError("not_found", "That project is not in the project list.")
+            home = os.path.realpath(self.home)
+            if home == path or home.startswith(path + os.sep) or any(
+                    other.startswith(path + os.sep) for other in paths if other != path):
+                raise AppError("project_contains_data", "This folder contains app data or another listed project. Move individual projects instead.")
+            project = self.projects.get(path) or Project(path)
+            if not project.compile_lock.acquire(blocking=False):
+                raise AppError("busy", "A compile is running. Wait for it to finish before deleting this project.")
+            bucket = None
+            try:
+                try:
+                    os.makedirs(self.trash_dir, mode=0o700, exist_ok=True)
+                    bucket = tempfile.mkdtemp(prefix="project-", dir=self.trash_dir)
+                    target = os.path.join(bucket, project.name)
+                    os.rename(path, target)
+                except OSError as error:
+                    if bucket:
+                        try:
+                            os.rmdir(bucket)
+                        except OSError:
+                            pass
+                    raise AppError("move_failed", f"Could not move the project to OpenPrism Trash. The original folder was kept: {error}") from error
+                project.trashed = True
+                self.projects.pop(path, None)
+                # Listing/recent discovery ignores the now-missing original location.
+                return {"trash_path": target}
+            finally:
+                project.compile_lock.release()
 
     def rename(self, project: Project, name: str) -> dict:
         name = (name or "").strip()
@@ -513,7 +549,7 @@ def _project_new(app, d):
 
 def _state(app, d):
     return {"providers": app.providers.list(), "projects": app.project_rows(), "projects_dir": app.projects_dir,
-            "settings": app.settings()}
+            "trash_dir": app.trash_dir, "settings": app.settings()}
 
 
 def _synctex_to_pdf(app, d):
@@ -585,6 +621,7 @@ ROUTES = {
     "/api/state": _state,
     "/api/project/open": lambda app, d: app.open_project(d.get("path") or ""),
     "/api/project/new": _project_new,
+    "/api/project/delete": lambda app, d: app.delete_project(d.get("path")),
     "/api/project/duplicate": lambda app, d: app.duplicate(app.project(d)),
     "/api/project/rename": lambda app, d: app.rename(app.project(d), d.get("name")),
     "/api/project/search": lambda app, d: {"results": app.project(d).search(d.get("query"))},
