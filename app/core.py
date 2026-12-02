@@ -16,7 +16,7 @@ import zipfile
 import zlib
 
 PRIVATE_DIRS = {".git", ".openprism"}
-HIDDEN_NAMES = PRIVATE_DIRS | {"__MACOSX", "node_modules", ".DS_Store"}
+HIDDEN_NAMES = PRIVATE_DIRS | {"__macosx", "node_modules", ".ds_store"}
 MAX_TEXT_BYTES = 5 * 1024 * 1024
 MAX_TREE_NODES = 5000
 MAX_ZIP_ENTRIES = 20000
@@ -41,10 +41,12 @@ def safe_path(root: str, rel: str) -> str:
     if not isinstance(rel, str) or not rel or "\0" in rel or os.path.isabs(rel):
         raise AppError("path_refused", f"Path refused: {rel!r}")
     parts = rel.replace("\\", "/").split("/")
-    if ".." in parts or PRIVATE_DIRS.intersection(parts):
+    if ".." in parts or PRIVATE_DIRS.intersection(p.casefold() for p in parts):
         raise AppError("path_refused", f"Path refused: {rel!r}")
     full = os.path.realpath(os.path.join(root, rel))
     if not full.startswith(root + os.sep):
+        raise AppError("path_refused", f"Path refused: {rel!r}")
+    if PRIVATE_DIRS.intersection(p.casefold() for p in os.path.relpath(full, root).split(os.sep)):
         raise AppError("path_refused", f"Path refused: {rel!r}")
     return full
 
@@ -76,7 +78,7 @@ class Project:
             base = os.path.join(self.root, dir_rel) if dir_rel else self.root
             entries = sorted(os.scandir(base), key=lambda e: (not e.is_dir(follow_symlinks=False), e.name.lower()))
             for entry in entries:
-                if entry.name in HIDDEN_NAMES:
+                if entry.name.casefold() in HIDDEN_NAMES:
                     continue
                 count += 1
                 if count > MAX_TREE_NODES:
@@ -321,8 +323,25 @@ class Project:
     # History
 
     def _git(self, *args: str, check: bool = True) -> str:
-        cmd = ["git", "-C", self.root, "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", *args]
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        cmd = ["git", "-C", self.root, "--git-dir", os.path.join(self.root, ".git"), "--work-tree", self.root,
+               "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "commit.gpgsign=false",
+               "-c", "submodule.recurse=false", "-c", "diff.ignoreSubmodules=all"]
+        env = os.environ.copy()
+        env.pop("GIT_CONFIG", None)  # The query must read the same config as add/restore.
+        # Attributes can select arbitrarily named drivers. Disable their commands in
+        # every config scope, including includes, while preserving required-filter failures.
+        names = subprocess.run([*cmd, "config", "--includes", "-z", "--name-only", "--get-regexp",
+                                r"^(filter\..*\.(clean|smudge|process)|diff\..*\.(command|textconv)|"
+                                r"merge\..*\.driver|hook\..*\.command)$"],
+                               env=env, capture_output=True, timeout=60)
+        if names.returncode not in (0, 1):
+            raise AppError("git", "The project Git configuration could not be checked.")
+        env["OPENPRISM_EMPTY_GIT_SETTING"] = ""
+        for name in os.fsdecode(names.stdout).split("\0")[:-1]:
+            if name.startswith("hook."):
+                name = name.removesuffix(".command") + ".enabled"
+            cmd.append(f"--config-env={name}=OPENPRISM_EMPTY_GIT_SETTING")
+        result = subprocess.run([*cmd, *args], env=env, capture_output=True, text=True, timeout=60)
         if check and result.returncode != 0:
             raise AppError("git", result.stderr.strip()[:500] or "git failed")
         return result.stdout
@@ -358,7 +377,8 @@ class Project:
     def history_list(self) -> list[dict]:
         if not os.path.isdir(os.path.join(self.root, ".git")):
             return []
-        out = self._git("log", "-n", "200", "--format=%H%x09%ct%x09%s", check=False)
+        out = self._git("log", "--no-patch", "--no-ext-diff", "--no-textconv", "-n", "200",
+                        "--format=%H%x09%ct%x09%s", check=False)
         commits = []
         for row in out.splitlines():
             parts = row.split("\t", 2)
@@ -566,7 +586,10 @@ def import_zip(zip_path: str, dest: str) -> None:
                 raise AppError("unsafe_zip", f"Refused: an entry escapes the project ({info.filename}).")
             if stat.S_ISLNK(info.external_attr >> 16):
                 raise AppError("unsafe_zip", f"Refused: the zip holds a symlink ({info.filename}).")
-            if not parts or HIDDEN_NAMES.intersection(parts):
+            folded = {p.casefold() for p in parts}
+            if ".git" in folded:
+                raise AppError("unsafe_zip", "Refused: the zip contains Git metadata.")
+            if not parts or HIDDEN_NAMES.intersection(folded):
                 continue
             total += info.file_size
             if total > MAX_ZIP_BYTES:
@@ -588,6 +611,9 @@ def import_zip(zip_path: str, dest: str) -> None:
                         shutil.copyfileobj(source, sink)
             except (zipfile.BadZipFile, EOFError, zlib.error):
                 raise AppError("bad_zip", "That zip contains corrupt file data.") from None
+            # The destination filesystem may treat additional spellings as .git.
+            if any(os.path.lexists(os.path.join(folder, ".git")) for folder, _, _ in os.walk(staged)):
+                raise AppError("unsafe_zip", "Refused: the zip contains Git metadata.")
             if existing_dest:
                 for name in os.listdir(staged):
                     os.rename(os.path.join(staged, name), os.path.join(dest, name))

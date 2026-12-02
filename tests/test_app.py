@@ -64,7 +64,7 @@ class TempCase(unittest.TestCase):
 
 
 class PathTests(TempCase):
-    BAD = ["../outside.txt", "sec/../../outside.txt", "/etc/passwd", ".git/config", "sec/.git/config",
+    BAD = ["../outside.txt", "sec/../../outside.txt", "/etc/passwd", ".git/config", "sec/.GIT/config",
            ".openprism/build/x", "link-out/secret.txt", "file-link.txt", ""]
 
     def setUp(self):
@@ -207,10 +207,16 @@ class ZipTests(TempCase):
             import_zip(path, os.path.join(self.tmp, "dest"))
         self.assertEqual(caught.exception.code, "unsafe_zip")
 
-    def test_a_git_folder_in_a_zip_is_not_unpacked(self):
-        dest = os.path.join(self.tmp, "dest")
-        import_zip(self.make_zip([("main.tex", "x"), (".git/hooks/pre-commit", "evil")]), dest)
-        self.assertFalse(os.path.exists(os.path.join(dest, ".git")))
+    def test_git_metadata_in_any_case_rejects_the_whole_zip(self):
+        members = (".git/hooks/pre-commit", ".Git/config", ".GIT/hooks/x", r"paper\.gIt\HEAD")
+        for index, member in enumerate(members):
+            with self.subTest(member=member):
+                dest = os.path.join(self.tmp, f"dest-{index}")
+                archive = self.make_zip([("main.tex", "paper"), (member, "")])
+                with self.assertRaises(AppError) as caught:
+                    import_zip(archive, dest)
+                self.assertEqual(caught.exception.code, "unsafe_zip")
+                self.assertFalse(os.path.exists(dest))
 
     def test_export_then_import_keeps_folders_and_bytes(self):
         with open(os.path.join(self.root, "sec", "fig.bin"), "wb") as handle:
@@ -334,6 +340,28 @@ class SyncTexTests(unittest.TestCase):
 
 
 class HistoryTests(TempCase):
+    def test_history_disables_configured_filters_and_hooks(self):
+        self.project.history_commit("first")
+        drivers = ("filter.paper.clean", "filter.paper.smudge", "filter.paper.process",
+                   "diff.paper.command", "diff.paper.textconv", "merge.paper.driver")
+        for setting in (*drivers, "hook.paper.command"):
+            self.project._git("config", setting, "unused-test-command")
+        self.project._git("config", "hook.paper.event", "pre-commit")
+        for setting in drivers:
+            self.assertEqual(self.project._git("config", "--get", setting).strip(), "")
+        self.assertEqual(self.project._git("config", "--bool", "--get", "hook.paper.enabled").strip(), "false")
+        self.assertEqual(self.project._git("config", "--get", "core.hooksPath").strip(), os.devnull)
+        self.write(".gitattributes", "*.tex filter=paper diff=paper merge=paper\n")
+        self.write("main.tex", "unaltered paper\n")
+        self.project.history_commit("with attributes")
+        self.assertEqual(self.project._git("show", "HEAD:main.tex"), "unaltered paper\n")
+        self.project._git("config", "filter.paper.required", "true")
+        self.write("main.tex", "requires conversion\n")
+        with self.assertRaises(AppError) as refused:
+            self.project.history_commit("requires filter")
+        self.assertEqual(refused.exception.code, "git")
+        self.assertEqual(self.project._git("show", "HEAD:main.tex"), "unaltered paper\n")
+
     def test_restore_brings_back_old_text_as_a_new_commit(self):
         first = self.project.history_commit("first")
         self.write("main.tex", "second version")
@@ -402,6 +430,18 @@ class ProviderTests(TempCase):
         self.assertTrue(same["consented"])
         moved = self.providers.save({**row, "base_url": "https://b.example"})
         self.assertFalse(moved["consented"])
+
+    def test_legacy_key_needs_a_known_destination(self):
+        legacy = {"id": "older", "name": "A", "type": "openai", "base_url": "https://a.example", "consented": False}
+        self.providers.keychain.set(legacy["id"], KEY)
+        for consented in (True, False):
+            with open(self.providers.path, "w", encoding="utf-8") as handle:
+                json.dump([{**legacy, "consented": consented}], handle)
+            self.assertEqual(self.providers.with_key("older")[1] is not None, consented)
+        self.providers.consent("older")
+        self.assertTrue(self.providers.with_key("older")[1] is None)
+        self.providers.set_key("older", KEY, legacy["type"], legacy["base_url"])
+        self.assertTrue(self.providers.with_key("older")[1] == KEY)
 
     def test_the_key_never_reaches_the_providers_file(self):
         row = self.providers.save({"type": "openai", "name": "O", "base_url": "https://o.example/v1", "model": "m"})
@@ -788,7 +828,7 @@ class ServerTests(TempCase):
     def test_no_route_ever_returns_a_saved_key(self):
         row = json.loads(self.call("POST", "/api/provider/save", {
             "type": "anthropic", "name": "A", "base_url": "http://127.0.0.1:9", "model": "m"})[1])
-        response = self.call("POST", "/api/key/set", {"provider": row["id"], "key": KEY})
+        response = self._set_key(row)
         self.assertNotIn(KEY.encode(), response[1])
         self.assertNotIn(KEY.encode(), self.call("POST", "/api/state", {})[1])
         self.assertTrue(json.loads(self.call("POST", "/api/state", {})[1])["providers"][0]["has_key"])
@@ -813,13 +853,31 @@ class ServerTests(TempCase):
             self.addCleanup(instance.shutdown)
         row = json.loads(self.call("POST", "/api/provider/save", {
             "type": "anthropic", "name": "A", "base_url": f"http://127.0.0.1:{fake.server_address[1]}", "model": "m"})[1])
-        self.call("POST", "/api/key/set", {"provider": row["id"], "key": KEY})
+        self.assertEqual(self._set_key(row)[0], 200)
         status, data, _ = self.call("POST", "/api/provider/models", {
             "provider": row["id"], "type": "openai", "base_url": f"http://127.0.0.1:{other.server_address[1]}"})
         self.assertEqual(status, 200)
         self.assertNotIn(KEY.encode(), data)
         self.assertEqual(json.loads(data)["models"][0]["id"], "fake-opus")
         self.assertEqual(other.handler.seen, [])
+
+    def test_changing_the_saved_address_requires_a_key_for_the_new_destination(self):
+        row, fake = self._provider_with_fake()
+        provider = {"provider": row["id"]}
+        self.assertEqual(self.call("POST", "/api/provider/models", provider)[0], 200)
+        count = len(fake.handler.seen)
+        moved = json.loads(self.call("POST", "/api/provider/save", {**row, "base_url": row["base_url"] + "/new"})[1])
+        status, body, _ = self.call("POST", "/api/provider/models", provider)
+        self.assertEqual(len(fake.handler.seen), count, "discovery contacted the changed address")
+        self.assertEqual((status, json.loads(body)["error"]["code"]), (400, "no_key"))
+        self.assertFalse(moved["has_key"])
+        self.assertFalse(moved["consented"])
+        key_form = {**provider, "key": KEY, "type": row["type"], "base_url": row["base_url"]}
+        self.assertEqual(self.call("POST", "/api/key/set", key_form)[0], 400, "a stale form installed its key")
+        self.assertEqual(self.call("POST", "/api/key/set", {**key_form, "base_url": moved["base_url"]})[0], 200)
+        self.assertEqual(self.call("POST", "/api/provider/models", provider)[0], 200)
+        self.assertTrue(fake.handler.seen[-1]["path"].startswith("/new/"))
+        self.assertFalse(self.app.keychain.has(row["id"]), "the original keychain account was reused")
 
     def test_a_pasted_key_lists_models_without_being_saved_or_returned(self):
         fake = fake_provider.serve(expected_key=KEY)
@@ -849,10 +907,14 @@ class ServerTests(TempCase):
         self.addCleanup(fake.shutdown)
         row = json.loads(self.call("POST", "/api/provider/save", {
             "type": "anthropic", "name": "A", "base_url": f"http://127.0.0.1:{fake.server_address[1]}", **options})[1])
-        self.call("POST", "/api/key/set", {"provider": row["id"], "key": KEY})
+        self.assertEqual(self._set_key(row)[0], 200)
         self.call("POST", "/api/provider/consent", {"provider": row["id"]})
         self.call("POST", "/api/project/open", {"path": self.root})
         return row, fake
+
+    def _set_key(self, row):
+        return self.call("POST", "/api/key/set", {
+            "provider": row["id"], "type": row["type"], "base_url": row["base_url"], "key": KEY})
 
     def _send(self, provider, **fields):
         status, data, _ = self.call("POST", "/api/assistant/send", {

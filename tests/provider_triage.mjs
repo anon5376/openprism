@@ -469,7 +469,8 @@ test('pending confirmed deletion preserves later edits as an unsaved new provide
   await saving;
   assert.notEqual(created.id, deleted.id);
   assert.equal(ui.storedKey(created.id), key);
-  assert.equal(ui.calls.filter((call) => call.route === 'key/set').at(-1).body.provider, created.id);
+  const submitted = ui.calls.filter((call) => call.route === 'key/set').at(-1).body;
+  assert.deepEqual([submitted.provider, submitted.type, submitted.base_url], [created.id, created.type, created.base_url]);
   assert.equal(ui.S.providers.some((provider) => provider.id === deleted.id), false);
 });
 
