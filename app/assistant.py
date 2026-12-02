@@ -277,14 +277,13 @@ class Proposals:
             return {"rel": row["rel"], "status": "undone", "hash": None}
         if row["status"] != "kept":
             raise AppError("edit_refused", "That proposal was already undone.")
-        full = safe_path(project.root, row["rel"])
-        with open(full, "rb") as handle:
-            if sha256(handle.read()) != row["after_hash"]:
-                raise AppError("edit_refused", f"{row['rel']} changed after Keep, so Undo would lose work.")
         digest = None
         if row["before"] is None:
-            os.unlink(full)
+            project.undo_create(row["rel"], row["after_hash"])
         else:
+            with project.open_file(row["rel"]) as handle:
+                if sha256(handle.read()) != row["after_hash"]:
+                    raise AppError("edit_refused", f"{row['rel']} changed after Keep, so Undo would lose work.")
             digest = project.file_write(row["rel"], row["before"], row["after_hash"])
         row["status"] = "undone"
         return {"rel": row["rel"], "status": "undone", "hash": digest}

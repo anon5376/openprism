@@ -1,6 +1,8 @@
 """Projects, files, compile, SyncTeX and history. Nothing here knows about HTTP."""
 from __future__ import annotations
 
+from contextlib import contextmanager, ExitStack, suppress
+import errno
 import gzip
 import hashlib
 import os
@@ -9,9 +11,9 @@ import shutil
 import signal
 import stat
 import subprocess
-import tempfile
 import threading
 import time
+import uuid
 import zipfile
 import zlib
 
@@ -46,7 +48,51 @@ def safe_path(root: str, rel: str) -> str:
     full = os.path.realpath(os.path.join(root, rel))
     if not full.startswith(root + os.sep):
         raise AppError("path_refused", f"Path refused: {rel!r}")
+    if PRIVATE_DIRS.intersection(os.path.relpath(full, root).split(os.sep)):
+        raise AppError("path_refused", f"Path refused: {rel!r}")
     return full
+
+
+@contextmanager
+def _directory(path, *, dir_fd=None, create=False):
+    """Walk a canonical absolute path, or a relative path below an open directory."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(os.sep, flags) if dir_fd is None else os.dup(dir_fd)
+    try:
+        for part in path.split(os.sep):
+            if part in ("", "."):
+                continue
+            if part == "..":
+                raise AppError("path_refused", f"Path refused: {path!r}")
+            try:
+                child = os.open(part, flags, dir_fd=fd)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                with suppress(FileExistsError):
+                    os.mkdir(part, dir_fd=fd)
+                child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        yield fd
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise AppError("path_refused", f"Path refused: {exc.filename!r}") from None
+        raise
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def _read_at(directory, name):
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise AppError("not_found", f"No such file: {name}")
+        with open(fd, "rb", closefd=False) as handle:
+            yield handle
+    finally:
+        os.close(fd)
 
 
 class Project:
@@ -109,14 +155,26 @@ class Project:
         collect(self.tree())
         return out
 
+    @contextmanager
+    def _file_parent(self, rel, *, create=False):
+        checked = os.path.relpath(safe_path(self.root, rel), self.root)
+        parent, name = os.path.split(checked)
+        with _directory(self.root) as root, _directory(parent, dir_fd=root, create=create) as directory:
+            yield directory, name
+
+    @contextmanager
+    def open_file(self, rel):
+        with self._file_parent(rel) as (directory, name), _read_at(directory, name) as handle:
+            yield handle
+
     def file_read(self, rel: str) -> dict:
-        full = safe_path(self.root, rel)
-        if not os.path.isfile(full):
-            raise AppError("not_found", f"No such file: {rel}")
-        if os.path.getsize(full) > MAX_TEXT_BYTES:
+        try:
+            with self.open_file(rel) as handle:
+                data = handle.read(MAX_TEXT_BYTES + 1)
+        except FileNotFoundError:
+            raise AppError("not_found", f"No such file: {rel}") from None
+        if len(data) > MAX_TEXT_BYTES:
             raise AppError("too_large", f"{rel} is too large to open as text.")
-        with open(full, "rb") as handle:
-            data = handle.read()
         try:
             text = data.decode("utf-8")
         except UnicodeDecodeError:
@@ -125,54 +183,50 @@ class Project:
 
     def file_write(self, rel: str, text: str, expected_hash: str | None) -> str:
         """Write text. expected_hash None means the file must not exist yet."""
-        full = safe_path(self.root, rel)
-        if expected_hash is None:
-            if os.path.lexists(full):
-                raise AppError("stale", f"{rel} already exists.")
-        else:
-            try:
-                with open(full, "rb") as handle:
-                    current = sha256(handle.read())
-            except FileNotFoundError:
-                raise AppError("stale", f"{rel} was removed on disk.") from None
-            if current != expected_hash:
-                raise AppError("stale", f"{rel} changed on disk.")
         data = text.encode("utf-8")
-        os.makedirs(os.path.dirname(full), exist_ok=True)
-        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(full), prefix=".openprism-tmp-")
         try:
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(data)
-            if expected_hash is None:
-                os.chmod(tmp, 0o644)
+            with self._file_parent(rel, create=expected_hash is None) as (directory, name):
+                tmp = ".openprism-tmp-" + uuid.uuid4().hex
+                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                fd = os.open(tmp, flags, 0o600, dir_fd=directory)
                 try:
-                    os.link(tmp, full)
-                except FileExistsError:
-                    raise AppError("stale", f"{rel} already exists.") from None
-                try:
-                    os.unlink(tmp)
-                except OSError:
-                    # Publication succeeded; cleanup must not turn it into a failed create.
+                    with os.fdopen(fd, "wb") as handle:
+                        handle.write(data)
+                        handle.flush()
+                        if expected_hash is None:
+                            os.fchmod(fd, 0o644)
+                        else:
+                            with _read_at(directory, name) as current:
+                                if sha256(current.read()) != expected_hash:
+                                    raise AppError("stale", f"{rel} changed on disk.")
+                                os.fchmod(fd, stat.S_IMODE(os.fstat(current.fileno()).st_mode))
+                    if expected_hash is None:
+                        try:
+                            os.link(tmp, name, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
+                        except FileExistsError:
+                            raise AppError("stale", f"{rel} already exists.") from None
+                    else:
+                        os.replace(tmp, name, src_dir_fd=directory, dst_dir_fd=directory)
+                except BaseException:
+                    with suppress(FileNotFoundError):
+                        os.unlink(tmp, dir_fd=directory)
+                    raise
+                if expected_hash is None:
                     try:
-                        os.unlink(tmp)
+                        os.unlink(tmp, dir_fd=directory)
                     except OSError:
-                        pass  # A persistent cleanup failure may leave the temporary hard link.
-            else:
-                try:
-                    shutil.copymode(full, tmp)
-                    with open(full, "rb") as handle:
-                        current = sha256(handle.read())
-                except FileNotFoundError:
-                    raise AppError("stale", f"{rel} was removed on disk.") from None
-                if current != expected_hash:
-                    raise AppError("stale", f"{rel} changed on disk.")
-                # Detect changes during preparation; replace is not a hash-conditional CAS.
-                os.replace(tmp, full)
-        except BaseException:
-            if os.path.exists(tmp):
-                os.unlink(tmp)
-            raise
+                        # A published create stays successful if cleanup fails.
+                        with suppress(OSError):
+                            os.unlink(tmp, dir_fd=directory)
+        except FileNotFoundError:
+            raise AppError("stale", f"{rel} was removed on disk.") from None
         return sha256(data)
+
+    def undo_create(self, rel: str, expected_hash: str) -> None:
+        with self._file_parent(rel) as (directory, name), _read_at(directory, name) as handle:
+            if sha256(handle.read()) != expected_hash:
+                raise AppError("edit_refused", f"{rel} changed after Keep, so Undo would lose work.")
+            os.unlink(name, dir_fd=directory)
 
     def main_file_detect(self) -> str | None:
         found = []
@@ -226,14 +280,14 @@ class Project:
 
     def _compile(self, engine: str, main: str, main_path: str, on_line) -> dict:
         outdir = os.path.join(self.root, ".openprism", "build")
-        os.makedirs(outdir, exist_ok=True)
         stem = os.path.splitext(os.path.basename(main))[0]
         pdf = os.path.join(outdir, stem + ".pdf")
         synctex = os.path.join(outdir, stem + ".synctex.gz")
         log = os.path.join(outdir, stem + ".log")
-        for path in (pdf, synctex, log):
-            if os.path.exists(path):
-                os.unlink(path)
+        with _directory(self.root) as root, _directory(".openprism/build", dir_fd=root, create=True) as build:
+            for path in (pdf, synctex, log):
+                with suppress(FileNotFoundError):
+                    os.unlink(os.path.basename(path), dir_fd=build)
         cwd = os.path.dirname(main_path)
         # --untrusted turns shell escape off. continue-on-errors reports every error, not only the first.
         cmd = [engine, "-X", "compile", os.path.basename(main), "--untrusted", "--synctex",
@@ -544,16 +598,59 @@ def _input_rel(name: str, root: str) -> str | None:
     return os.path.relpath(full, root)
 
 
+@contextmanager
+def _write_at(directory, name, *, source=None):
+    flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+    fd = os.open(name, flags, 0o666, dir_fd=directory)
+    try:
+        target = os.fstat(fd)
+        if not stat.S_ISREG(target.st_mode):
+            raise AppError("path_refused", f"Path refused: {name!r}")
+        if source is not None and os.path.samestat(target, os.fstat(source.fileno())):
+            raise shutil.SameFileError(f"Source and destination are the same file: {name!r}")
+        os.ftruncate(fd, 0)
+        with open(fd, "wb", closefd=False) as handle:
+            yield handle
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def _zip_stage(parent):
+    # Stage on the destination filesystem so the final directory rename is atomic.
+    name = ".openprism-import-" + uuid.uuid4().hex
+    os.mkdir(name, mode=0o700, dir_fd=parent)
+    with _directory(name, dir_fd=parent) as stage:
+        try:
+            yield stage
+        finally:
+            # fwalk anchors cleanup to the original directory, including on Python 3.9.
+            for _, dirs, files, directory in os.fwalk(".", topdown=False, dir_fd=stage):
+                for entry in files:
+                    os.unlink(entry, dir_fd=directory)
+                for entry in dirs:
+                    try:
+                        os.rmdir(entry, dir_fd=directory)
+                    except NotADirectoryError:
+                        os.unlink(entry, dir_fd=directory)
+            os.rmdir(name, dir_fd=parent)
+
+
 def import_zip(zip_path: str, dest: str) -> None:
     """Stage the archive before placing a complete project at dest."""
-    existing_dest = os.path.exists(dest)
-    if existing_dest and os.listdir(dest):
-        raise AppError("dest_not_empty", f"{dest} is not empty.")
-    try:
-        archive = zipfile.ZipFile(zip_path)
-    except zipfile.BadZipFile:
-        raise AppError("bad_zip", "That file is not a readable zip.") from None
-    with archive:
+    parent_path, dest_name = os.path.split(os.path.abspath(dest))
+    with ExitStack() as stack:
+        parent = stack.enter_context(_directory(os.path.realpath(parent_path), create=True))
+        try:
+            target = stack.enter_context(_directory(dest_name, dir_fd=parent))
+        except FileNotFoundError:
+            target = None
+        if target is not None and os.listdir(target):
+            raise AppError("dest_not_empty", f"{dest} is not empty.")
+        try:
+            archive = stack.enter_context(zipfile.ZipFile(zip_path))
+        except zipfile.BadZipFile:
+            raise AppError("bad_zip", "That file is not a readable zip.") from None
         infos = archive.infolist()
         if len(infos) > MAX_ZIP_ENTRIES:
             raise AppError("bad_zip", "That zip has too many files.")
@@ -572,38 +669,51 @@ def import_zip(zip_path: str, dest: str) -> None:
             if total > MAX_ZIP_BYTES:
                 raise AppError("bad_zip", "That zip unpacks to more than 1 GB.")
             wanted.append((info, parts))
-        parent = os.path.dirname(os.path.abspath(dest))
-        os.makedirs(parent, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix=".openprism-import-", dir=parent) as tmp:
-            staged = os.path.join(tmp, "project")
-            os.mkdir(staged)
+        with _zip_stage(parent) as tmp, _directory("project", dir_fd=tmp, create=True) as staged:
             try:
                 for info, parts in wanted:
-                    target = os.path.join(staged, *parts)
-                    if info.is_dir():
-                        os.makedirs(target, exist_ok=True)
-                        continue
-                    os.makedirs(os.path.dirname(target), exist_ok=True)
-                    with archive.open(info) as source, open(target, "wb") as sink:
-                        shutil.copyfileobj(source, sink)
+                    folders = parts if info.is_dir() else parts[:-1]
+                    with _directory(os.sep.join(folders), dir_fd=staged, create=True) as directory:
+                        if not info.is_dir():
+                            with archive.open(info) as source, _write_at(directory, parts[-1]) as sink:
+                                shutil.copyfileobj(source, sink)
             except (zipfile.BadZipFile, EOFError, zlib.error):
                 raise AppError("bad_zip", "That zip contains corrupt file data.") from None
-            if existing_dest:
+            if target is not None:
+                try:
+                    current = os.stat(dest_name, dir_fd=parent, follow_symlinks=False)
+                except FileNotFoundError:
+                    current = None
+                if current is None or not os.path.samestat(current, os.fstat(target)):
+                    raise AppError("path_refused", "The import destination changed during staging.")
+                if os.listdir(target):
+                    raise AppError("dest_not_empty", f"{dest} is not empty.")
                 for name in os.listdir(staged):
-                    os.rename(os.path.join(staged, name), os.path.join(dest, name))
+                    os.rename(name, name, src_dir_fd=staged, dst_dir_fd=target)
             else:
-                os.rename(staged, dest)
+                os.rename("project", dest_name, src_dir_fd=tmp, dst_dir_fd=parent)
 
 
 def copy_project(project: Project, dest: str) -> None:
     """A clean copy of the files. History and build output stay behind."""
-    for rel in project.file_list():
-        target = os.path.join(dest, rel)
-        os.makedirs(os.path.dirname(target), exist_ok=True)
-        shutil.copyfile(safe_path(project.root, rel), target)
+    parent, name = os.path.split(os.path.abspath(dest))
+    with _directory(os.path.realpath(parent), create=True) as base:
+        with _directory(name, dir_fd=base, create=True) as root:
+            for rel in project.file_list():
+                folder, name = os.path.split(rel)
+                with project.open_file(rel) as source, _directory(folder, dir_fd=root, create=True) as directory:
+                    with _write_at(directory, name, source=source) as sink:
+                        shutil.copyfileobj(source, sink)
 
 
 def export_zip(project: Project, dest: str) -> None:
     with zipfile.ZipFile(dest, "w", zipfile.ZIP_DEFLATED) as archive:
         for rel in project.file_list():
-            archive.write(safe_path(project.root, rel), rel)
+            with project.open_file(rel) as source:
+                entry = os.fstat(source.fileno())
+                info = zipfile.ZipInfo(rel, time.localtime(entry.st_mtime)[:6])
+                info.external_attr = entry.st_mode << 16
+                info.file_size = entry.st_size
+                info.compress_type = archive.compression
+                with archive.open(info, "w") as sink:
+                    shutil.copyfileobj(source, sink)
