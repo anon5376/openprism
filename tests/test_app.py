@@ -12,6 +12,7 @@ import threading
 import time
 import unittest
 import zipfile
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "app"))
@@ -104,6 +105,16 @@ class PathTests(TempCase):
 
 
 class FileTests(TempCase):
+    def test_checked_read_refuses_a_replaced_path_component(self):
+        # Keep the previously checked name. A dangling link models the new
+        # directory entry without supplying any data through the link.
+        checked = os.path.join(self.root, "sec", "two.tex")
+        os.rename(os.path.join(self.root, "sec"), os.path.join(self.root, "original"))
+        os.symlink("missing", os.path.join(self.root, "sec"))
+        with patch("core.safe_path", return_value=checked), self.assertRaises(AppError) as caught:
+            self.project.file_read("sec/two.tex")
+        self.assertEqual(caught.exception.code, "path_refused")
+
     def test_a_stale_write_is_refused_and_leaves_the_file_alone(self):
         first = self.project.file_read("main.tex")
         self.write("main.tex", "changed on disk")
@@ -143,6 +154,23 @@ class ProjectToolTests(TempCase):
 
 
 class ZipTests(TempCase):
+    def test_import_refuses_a_destination_replaced_during_staging(self):
+        dest = os.path.join(self.tmp, "destination")
+        os.mkdir(dest)
+        path = self.make_zip([("main.tex", "document")])
+        original_open = zipfile.ZipFile.open
+
+        def read_entry(archive, *args, **kwargs):
+            os.rename(dest, dest + "-original")
+            os.symlink("missing", dest)
+            return original_open(archive, *args, **kwargs)
+
+        with patch.object(zipfile.ZipFile, "open", read_entry), self.assertRaises(AppError) as caught:
+            import_zip(path, dest)
+        self.assertEqual(caught.exception.code, "path_refused")
+        self.assertEqual(os.listdir(dest + "-original"), [])
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "missing")))
+
     def make_zip(self, entries):
         path = os.path.join(self.tmp, "in.zip")
         with zipfile.ZipFile(path, "w") as archive:
@@ -229,6 +257,23 @@ class ZipTests(TempCase):
 
 
 class CompileTests(TempCase):
+    def test_symlinked_build_directory_refuses_cleanup(self):
+        outside = os.path.join(self.tmp, "outside")
+        os.mkdir(outside)
+        marker = os.path.join(outside, "main.pdf")
+        with open(marker, "wb") as handle:
+            handle.write(b"keep")
+        private = os.path.join(self.root, ".openprism")
+        os.mkdir(private)
+        os.symlink(outside, os.path.join(private, "build"))
+        self.fake_engine("exit 0")
+        with patch("core.os.unlink") as unlink, self.assertRaises(AppError) as caught:
+            self.project.compile("main.tex")
+        self.assertEqual(caught.exception.code, "path_refused")
+        unlink.assert_not_called()
+        with open(marker, "rb") as handle:
+            self.assertEqual(handle.read(), b"keep")
+
     def test_a_failed_compile_reports_the_right_file_and_line(self):
         self.fake_engine(
             'echo "note: Running TeX ..."\n'

@@ -26,17 +26,17 @@ class ConcurrentDocumentWriteTests(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in self.root.iterdir()), ['document.tex'])
 
     def concurrent_write(self, expected_hash):
-        make_temp = tempfile.mkstemp
+        open_stream = core.os.fdopen
         observed = []
 
         def writer_arrives(*args, **kwargs):
-            result = make_temp(*args, **kwargs)
+            result = open_stream(*args, **kwargs)
             self.path.write_text('Other writer document', encoding='utf-8')
             observed.append(True)
             return result
 
         error = None
-        with patch.object(core.tempfile, 'mkstemp', side_effect=writer_arrives):
+        with patch.object(core.os, 'fdopen', side_effect=writer_arrives):
             try:
                 self.project.file_write('document.tex', 'Local document', expected_hash)
             except AppError as caught:
