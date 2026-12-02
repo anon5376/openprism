@@ -1349,6 +1349,7 @@ function hostOf(url) {
 
 function keyHint() {
   const host = hostOf($('#p-url').value);
+  if (S.editingProvider?.has_key) return 'Saving a different URL or provider type removes the saved key.';
   return `Stored in the macOS keychain. It is never shown again, and it is sent only to ${host || 'the base URL above'}.`;
 }
 
@@ -1741,7 +1742,7 @@ async function saveProvider(event) {
       providerBaseline = draft;
     }
     if (key) {
-      await api('key/set', { provider: saved.id, key });
+      await api('key/set', { provider: saved.id, type: saved.type, base_url: saved.base_url, key });
       if (ownsForm() && $('#p-key').value === key && $('#p-type').value === draft[0]
           && $('#p-url').value === draft[2]) $('#p-key').value = '';
     }

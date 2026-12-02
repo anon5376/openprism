@@ -168,14 +168,49 @@ class Providers:
             json.dump(rows, handle, indent=2)
         os.replace(tmp, self.path)
 
-    def list(self) -> list[dict]:
-        return [{**row, "has_key": self.keychain.has(row["id"])} for row in self._load()]
+    def _public(self, row: dict) -> dict:
+        public = row.copy()
+        account = public.pop("key_account", None) or row["id"]
+        return {**public, "has_key": self.keychain.has(account)}
 
-    def get(self, provider_id: str) -> dict:
-        for row in self._load():
+    def list(self) -> list[dict]:
+        return [self._public(row) for row in self._load()]
+
+    @staticmethod
+    def _find(rows: list[dict], provider_id: str) -> dict:
+        for row in rows:
             if row["id"] == provider_id:
                 return row
         raise AppError("no_provider", "That provider is not set up.")
+
+    def get(self, provider_id: str) -> dict:
+        return self._find(self._load(), provider_id)
+
+    def with_key(self, provider_id: str, *, require_consent: bool = False) -> tuple[dict, str | None]:
+        row = self.get(provider_id)
+        if require_consent and not row.get("consented"):
+            raise AppError("needs_consent", "Confirm what gets sent to this provider first.")
+        # A keychain account belongs to one destination for its lifetime.
+        # Older records only establish their destination if consent was already saved.
+        account = row.get("key_account", provider_id if row.get("consented") else None)
+        return row, self.keychain.get(account) if account else None
+
+    def set_key(self, provider_id: str, key: str, kind: str, base_url: str) -> None:
+        with self.lock:
+            rows = self._load()
+            row = self._find(rows, provider_id)
+            if kind != row["type"] or base_url != row["base_url"]:
+                raise AppError("key_destination", "The provider address or type changed. "
+                               "Reopen Settings and enter the key again.")
+            self.keychain.set(row.get("key_account") or provider_id, key)
+            if not row.get("key_account"):
+                row["key_account"] = provider_id
+                self._store(rows)
+
+    def delete_key(self, provider_id: str) -> None:
+        with self.lock:
+            row = self.get(provider_id)
+            self.keychain.delete(row.get("key_account") or provider_id)
 
     def save(self, data: dict) -> dict:
         kind = data.get("type")
@@ -189,42 +224,50 @@ class Providers:
             rows = self._load()
             existing = next((r for r in rows if r["id"] == data.get("id")), None)
             if existing:
-                # Consent names a destination, so moving the destination asks again.
                 moved = existing["base_url"] != base_url or existing["type"] != kind
-                existing.update(name=name, type=kind, base_url=base_url)
+                row = {**existing, "name": name, "type": kind, "base_url": base_url}
+                updated = [row if r is existing else r for r in rows]
                 if moved:
-                    existing["consented"] = False
-                row = existing
+                    row.update(consented=False, key_account=uuid.uuid4().hex)
+                    self._store_without_key(rows, updated, existing.get("key_account") or existing["id"])
+                else:
+                    self._store(updated)
             else:
                 slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or "provider"
-                row = {"id": f"{slug}-{uuid.uuid4().hex[:6]}", "name": name, "type": kind, "base_url": base_url,
-                       "consented": False}
-                rows.append(row)
-            self._store(rows)
-        return {**row, "has_key": self.keychain.has(row["id"])}
+                provider_id = f"{slug}-{uuid.uuid4().hex}"
+                row = {"id": provider_id, "name": name, "type": kind, "base_url": base_url,
+                       "consented": False, "key_account": provider_id}
+                self._store([*rows, row])
+            return self._public(row)
 
     def consent(self, provider_id: str) -> None:
         with self.lock:
             rows = self._load()
             for row in rows:
                 if row["id"] == provider_id:
+                    if "key_account" not in row and not row.get("consented"):
+                        row["key_account"] = None
                     row["consented"] = True
             self._store(rows)
+
+    def _store_without_key(self, previous: list[dict], updated: list[dict], account: str) -> None:
+        self._store(updated)
+        try:
+            self.keychain.delete(account)
+        except Exception:
+            try:
+                self._store(previous)
+            except Exception:
+                raise AppError("provider_restore_failed", "Key deletion failed and the provider settings "
+                               "could not be restored.") from None
+            raise
 
     def delete(self, provider_id: str) -> None:
         with self.lock:
             rows = self._load()
-            self._store([r for r in rows if r["id"] != provider_id])
-            try:
-                self.keychain.delete(provider_id)
-            except Exception:
-                try:
-                    # This instance's requests remain serialized through rollback.
-                    self._store(rows)
-                except Exception:
-                    raise AppError("provider_restore_failed", "Key deletion failed and the provider settings "
-                                   "could not be restored.") from None
-                raise
+            row = next((r for r in rows if r["id"] == provider_id), None)
+            if row:
+                self._store_without_key(rows, [r for r in rows if r is not row], row.get("key_account") or provider_id)
 
 
 # Edit proposals

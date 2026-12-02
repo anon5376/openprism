@@ -480,10 +480,7 @@ class Handler(BaseHTTPRequestHandler):
     def _post_send(self, data: dict) -> None:
         app = self.app
         project = app.project(data)
-        provider = app.providers.get(data.get("provider") or "")
-        if not provider.get("consented"):
-            raise AppError("needs_consent", "Confirm what gets sent to this provider first.")
-        key = app.keychain.get(provider["id"])
+        provider, key = app.providers.with_key(data.get("provider") or "", require_consent=True)
         if not key:
             raise AppError("no_key", "This provider has no API key yet. Add it in Settings.")
         text = (data.get("text") or "").strip()
@@ -561,22 +558,19 @@ def _synctex_to_source(app, d):
 
 
 def _key_set(app, d):
-    app.providers.get(d.get("provider") or "")
-    app.keychain.set(d["provider"], d.get("key"))
+    app.providers.set_key(d.get("provider") or "", d.get("key"), d.get("type"), d.get("base_url"))
     return {"has_key": True}
 
 
 def _key_delete(app, d):
-    app.providers.get(d.get("provider") or "")
-    app.keychain.delete(d["provider"])
+    app.providers.delete_key(d.get("provider") or "")
     return {"has_key": False}
 
 
 def _provider_models(app, d):
     """A pasted key asks at the URL in the form. A saved key only ever goes to its own provider's URL."""
     if d.get("provider"):
-        row = app.providers.get(d["provider"])
-        key = app.keychain.get(row["id"])
+        row, key = app.providers.with_key(d["provider"])
         if not key:
             raise AppError("no_key", "Paste your key to see your models.")
         return {"models": list_models(row["type"], row["base_url"], key)}
